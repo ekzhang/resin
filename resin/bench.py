@@ -68,10 +68,12 @@ def decode_output_budget(
 ) -> int:
     """Reserve output tokens without making a trace drain the decode pipeline.
 
-    The Engine retains a continuation only with more than two maximum output
-    steps remaining. Traces need that reservation *after* their last completion,
-    in addition to the worst-case accepted output count. Before constructing a
-    runner, the default is the draft count plus one; callers with a runner use
+    The Engine retains a continuation only while more than one maximum-size
+    output step remains, and a continuation lease stops at the request's output
+    limit. Traces reserve two maximum-size steps *after* their last completion,
+    in addition to the worst-case accepted output count, so the pending step
+    behind the last trace still has continuation headroom. Before constructing
+    a runner, the default is the draft count plus one; callers with a runner use
     its declared output bound. Physical cache writes do not consume output budget.
     Untraced requests keep their existing budget.
     """
@@ -92,7 +94,7 @@ def decode_output_budget(
             draft_tokens + 1
         )
     generated = 1 + (warmup_steps + measure_steps + trace_passes) * (draft_tokens + 1)
-    reservation = 2 * max_accepted_per_step + 1 if overlap else 0
+    reservation = 2 * max_accepted_per_step if overlap else 0
     return generated + reservation
 
 

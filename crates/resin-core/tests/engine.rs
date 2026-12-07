@@ -3,8 +3,12 @@ use resin_core::engine::{
     SchedulerConfig, Submission, TokenRows,
 };
 use resin_core::resources::kv::{KvGroupFamily, KvGroupLayout, KvLayout, KvRetention};
+use resin_core::resources::paged_kv::{
+    PrefixKey, PrefixStorage, PrefixStorageGroup, PrefixStorageOperation, PrefixStoragePolicy,
+    StorageOp,
+};
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 #[derive(Default)]
 struct Model {
@@ -2087,7 +2091,7 @@ fn engine_sized_reservation_chains_without_allocating_or_inflating_outputs() {
 }
 
 #[test]
-fn falling_back_after_a_wide_lease_preserves_unused_owned_pages() {
+fn an_early_drain_keeps_the_wide_lease_and_its_owned_pages() {
     let mut engine = bounded_reservation_engine(40, 256);
     let mut model = Model::default();
     let request = engine.submit(input(vec![1; 58], 11)).unwrap();
@@ -2102,8 +2106,7 @@ fn falling_back_after_a_wide_lease_preserves_unused_owned_pages() {
     engine
         .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
         .unwrap();
-    // Drain early as a runtime could request. Two minimal accepted blocks move
-    // the next anchor to60. A normal span now ends64, before the old wide end70.
+    // Drain early as a runtime could request. The next anchor moves to 60.
     engine
         .complete_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
         .unwrap();
@@ -2112,13 +2115,24 @@ fn falling_back_after_a_wide_lease_preserves_unused_owned_pages() {
         .unwrap()
         .unwrap();
     assert_eq!(next.context_lengths, [60]);
-    assert_eq!(next.cache_groups[0].block_indptr, [0, 16]);
-    assert!(!engine.retain_continuation(&next));
+    assert_eq!(next.cache_groups[0].block_indptr, [0, 18]);
+    assert!(engine.retain_continuation(&next));
+    let mut token = 5;
+    while engine.has_continuation() {
+        engine.continuation_plan().unwrap().unwrap();
+        engine
+            .complete_continuing_step_with(&mut model, TokenRows::new(&[token], &[0, 1]), Ok)
+            .unwrap();
+        token += 1;
+    }
     engine
-        .complete_step_with(&mut model, TokenRows::new(&[5], &[0, 1]), Ok)
+        .complete_step_with(&mut model, TokenRows::new(&[token], &[0, 1]), Ok)
         .unwrap();
     engine.close(&mut model).unwrap();
-    assert_eq!(request.take_result().unwrap(), [2, 3, 4, 5]);
+    assert_eq!(
+        request.take_result().unwrap(),
+        (2..=9).collect::<Vec<u32>>()
+    );
     assert_eq!(engine.cache_free_parent_count(), Some(40));
 }
 
@@ -2215,6 +2229,151 @@ fn stopped_continuation_publishes_result_but_keeps_pages_until_successor_finishe
         let metrics = engine.metrics_snapshot().unwrap();
         assert_eq!(metrics.aborted_requests, 0);
         assert_eq!(metrics.decode_tokens, u64::from(stop - 1));
+    }
+}
+
+#[test]
+fn rows_finishing_by_length_mid_chain_match_synchronous_output() {
+    let limits = [3, 6, 7, 40];
+    let run = |overlapped: bool| {
+        let mut engine = overlap_engine(64, 4);
+        let mut model = Model::default();
+        let requests = limits
+            .iter()
+            .map(|&limit| engine.submit(input(vec![1; 8], limit)).unwrap())
+            .collect::<Vec<_>>();
+        let continuations = if overlapped {
+            run_overlapped(&mut engine, &mut model)
+        } else {
+            while engine.has_work() {
+                engine.step(&mut model).unwrap();
+            }
+            0
+        };
+        assert!(!engine.has_work());
+        assert_eq!(engine.cache_free_parent_count(), Some(64));
+        let results = requests
+            .iter()
+            .map(|request| request.take_result().unwrap())
+            .collect::<Vec<_>>();
+        (results, continuations)
+    };
+    let (reference, _) = run(false);
+    let (overlapped, continuations) = run(true);
+    assert_eq!(overlapped, reference);
+    for (result, limit) in overlapped.iter().zip(limits) {
+        assert_eq!(result.len(), limit);
+    }
+    assert!(continuations > 0);
+}
+
+#[test]
+fn continuation_stops_before_a_length_limit_can_discard_a_successor() {
+    let make_engine = |maximum| {
+        EngineCore::new(
+            RunnerConfig {
+                cache_layout: Some(
+                    KvLayout::new(
+                        32,
+                        vec![KvGroupLayout::new(128, 1, KvRetention::FullContext).unwrap()],
+                    )
+                    .unwrap(),
+                ),
+                continuation_prefill: true,
+                max_accepted_per_step: maximum,
+                ..Default::default()
+            },
+            4,
+            512,
+            SchedulerConfig::default(),
+            false,
+        )
+        .unwrap()
+    };
+
+    for (maximum, limit, tokens_per_step) in [(1u32, 6usize, 1u32), (4, 16, 4), (2, 6, 1)] {
+        let run = |overlapped: bool| {
+            let mut engine = make_engine(maximum);
+            let mut model = Model::default();
+            let request = engine.submit(input(vec![1; 16], limit)).unwrap();
+            let mut decode_steps = 0usize;
+            let mut continuations = 0usize;
+            let mut next_token = 10u32;
+            let mut make_output = |plan: &ExecutionPlan<&'static str>| {
+                let width = if plan.phase == resin_core::Phase::Prefill {
+                    1
+                } else {
+                    decode_steps += 1;
+                    tokens_per_step
+                };
+                let tokens: Vec<u32> = (next_token..next_token + width).collect();
+                next_token += width;
+                OwnedTokenRows::new(tokens, vec![0, width]).unwrap()
+            };
+            while engine.has_work() {
+                let Some(plan) = engine.prepare_overlap_step(&mut model, None).unwrap() else {
+                    break;
+                };
+                let chained = overlapped && engine.retain_continuation(&plan);
+                let mut output = make_output(&plan);
+                while chained && engine.has_continuation() {
+                    let next = engine.continuation_plan().unwrap().unwrap();
+                    let following = make_output(&next);
+                    engine
+                        .complete_continuing_step_with(&mut model, Ok(output.view()), Ok)
+                        .unwrap();
+                    output = following;
+                    continuations += 1;
+                }
+                engine
+                    .complete_step_with(&mut model, Ok(output.view()), Ok)
+                    .unwrap();
+            }
+            (request.take_result().unwrap(), decode_steps, continuations)
+        };
+
+        let (sync_result, sync_steps, _) = run(false);
+        let (overlap_result, overlap_steps, continuations) = run(true);
+        assert_eq!(overlap_result, sync_result, "max={maximum}, limit={limit}");
+        assert_eq!(
+            overlap_steps, sync_steps,
+            "overlap ran a discarded decode step past max_output_tokens (max={maximum}, limit={limit})"
+        );
+        assert!(
+            continuations > 0,
+            "expected overlap before final step (max={maximum}, limit={limit})"
+        );
+    }
+
+    for maximum in [1u32, 4] {
+        let mut engine = make_engine(maximum);
+        let mut model = Model::default();
+        let request = engine
+            .submit(input(vec![1; 16], maximum as usize + 2))
+            .unwrap();
+        engine.step(&mut model).unwrap();
+        let plan = engine
+            .prepare_overlap_step(&mut model, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            engine.retain_continuation(&plan),
+            "remaining == maximum + 1 must still continue (max={maximum})"
+        );
+        engine.continuation_plan().unwrap().unwrap();
+        engine
+            .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
+            .unwrap();
+        assert!(
+            !engine.has_continuation(),
+            "remaining == maximum must drain without another successor (max={maximum})"
+        );
+        assert!(engine.continuation_plan().unwrap().is_none());
+        engine
+            .complete_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+            .unwrap();
+        assert!(!request.done() || maximum == 1);
+        engine.close(&mut model).unwrap();
     }
 }
 
@@ -2618,4 +2777,837 @@ fn a_displaced_rejected_request_does_not_block_a_higher_priority_request() {
     assert_eq!(higher.take_result().unwrap(), [11, 12, 13]);
     assert_eq!(rejected.take_result().unwrap(), [4]);
     assert_eq!(engine.cache_free_parent_count(), Some(3));
+}
+
+struct LongPromptLoad {
+    requests: usize,
+    capacity: u32,
+    prompt_base: usize,
+    prompt_step: usize,
+    output: usize,
+    chunk: u32,
+}
+
+const BLOCK: u32 = 16;
+
+fn drain_oversubscribed_long_prompts(load: LongPromptLoad, conservativeness: f64) -> u64 {
+    let context = (load.prompt_base + load.prompt_step * load.requests + load.output + 64) as u32;
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    load.capacity,
+                    vec![KvGroupLayout::new(BLOCK, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 2,
+            max_batch_tokens: NonZeroU32::new(load.chunk),
+            prefill_chunk_size: NonZeroU32::new(load.chunk),
+        },
+        load.requests,
+        context,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(load.chunk),
+            prefill_chunk_size: NonZeroU32::new(load.chunk).unwrap(),
+            schedule_conservativeness: conservativeness,
+        },
+        false,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    let handles = (0..load.requests)
+        .map(|index| {
+            // Distinct leading tokens keep every prompt private to its request.
+            let prompt = vec![1 + index as u32; load.prompt_base + index * load.prompt_step];
+            engine.submit(input(prompt, load.output)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut steps = 0;
+    while engine.has_work() {
+        steps += 1;
+        assert!(steps < 30_000, "engine livelocked with work still queued");
+        let plan = engine
+            .prepare_overlap_step(&mut model, None)
+            .unwrap()
+            .expect("queued work always yields a plan");
+        let tokens = plan
+            .token_indptr
+            .windows(2)
+            .map(|range| plan.token_ids[range[1] as usize - 1] + 1)
+            .collect::<Vec<_>>();
+        let offsets = (0..=tokens.len() as u32).collect::<Vec<_>>();
+        engine
+            .complete_step_with(&mut model, TokenRows::new(&tokens, &offsets), Ok)
+            .unwrap();
+    }
+    for handle in &handles {
+        assert_eq!(handle.take_result().unwrap().len(), load.output);
+    }
+    assert_eq!(
+        engine.cache_free_parent_count(),
+        Some(load.capacity as usize)
+    );
+    engine.metrics_snapshot().unwrap().retracted_requests
+}
+
+const OVERSUBSCRIBED: LongPromptLoad = LongPromptLoad {
+    requests: 40,
+    capacity: 150,
+    prompt_base: 130,
+    prompt_step: 2,
+    output: 700,
+    chunk: 64,
+};
+
+#[test]
+fn oversubscribed_multi_chunk_long_prompts_drain_without_livelock() {
+    let retracted = drain_oversubscribed_long_prompts(OVERSUBSCRIBED, 1.0);
+    assert!(retracted <= 16, "{retracted} retractions");
+}
+
+#[test]
+fn aggressive_conservativeness_zero_drains_multi_chunk_oversubscribed_queue() {
+    let retracted = drain_oversubscribed_long_prompts(OVERSUBSCRIBED, 0.0);
+    // The ratio decays back to 0 after each retraction, so sustained
+    // oversubscription retracts about twice as often as when it stayed raised
+    // (13 before, 30 after). The bound still catches a retraction storm.
+    assert!(retracted <= 32, "{retracted} retractions");
+}
+
+#[test]
+fn waiting_chunk_backfill_never_retracts_an_in_progress_running_prefill() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    30,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 2,
+            ..Default::default()
+        },
+        16,
+        128,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(32),
+            prefill_chunk_size: NonZeroU32::new(16).unwrap(),
+            schedule_conservativeness: 0.0,
+        },
+        false,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    // After four decodes each of seven requests owns three blocks but, at
+    // ratio zero, an unfloored estimate counts only two.
+    for index in 0..7 {
+        engine.submit(input(vec![100 + index; 4], 50)).unwrap();
+    }
+    for _ in 0..5 {
+        engine.step(&mut model).unwrap();
+    }
+    let running = engine.submit(input(vec![1; 32], 2)).unwrap();
+    engine.step(&mut model).unwrap();
+    engine.submit(input(vec![2; 32], 2)).unwrap();
+
+    let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    assert_eq!(plan.sequence_ids, [running.id()]);
+    assert_eq!(plan.token_indptr, [0, 16]);
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[34], &[0, 1]), Ok)
+        .unwrap();
+    assert_eq!(engine.metrics_snapshot().unwrap().retracted_requests, 0);
+}
+
+fn overlap_engine(capacity: u32, max_running: usize) -> EngineCore<&'static str> {
+    EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    capacity,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 1,
+            ..Default::default()
+        },
+        max_running,
+        64,
+        SchedulerConfig {
+            schedule_conservativeness: 0.0,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+}
+
+/// Drive the Engine the way the Python adapter does, with a runner whose
+/// device runs one step ahead: it launches the continuation before the previous
+/// step is harvested.
+fn run_overlapped(engine: &mut EngineCore<&'static str>, model: &mut Model) -> usize {
+    let mut continuations = 0;
+    while engine.has_work() {
+        let Some(plan) = engine.prepare_overlap_step(model, None).unwrap() else {
+            break;
+        };
+        let chained = engine.retain_continuation(&plan);
+        let mut output = model.forward(plan).unwrap();
+        while chained && engine.has_continuation() {
+            let mut next = engine.continuation_plan().unwrap().unwrap();
+            next.token_ids = (0..output.view().len())
+                .map(|row| *output.view().row(row).last().unwrap())
+                .collect();
+            let following = model.forward(next).unwrap();
+            engine
+                .complete_continuing_step_with(model, Ok(output.view()), Ok)
+                .unwrap();
+            output = following;
+            continuations += 1;
+        }
+        engine
+            .complete_step_with(model, Ok(output.view()), Ok)
+            .unwrap();
+    }
+    continuations
+}
+
+#[test]
+fn a_waiting_request_the_running_limit_blocks_keeps_the_continuation() {
+    let mut engine = overlap_engine(64, 1);
+    let mut model = Model::default();
+    engine.submit(input(vec![1; 10], 40)).unwrap();
+    engine.submit(input(vec![10; 10], 40)).unwrap();
+    engine.step(&mut model).unwrap();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    // The wide lease holds a full history page of progress for the chain.
+    assert_eq!(plan.cache_groups[0].block_indptr, [0, 4]);
+    assert!(engine.retain_continuation(&plan));
+    assert!(engine.has_continuation());
+    assert!(engine.continuation_plan().unwrap().is_some());
+}
+
+/// One running request holds most of the pool; the waiting prompt cannot fit.
+fn kv_blocked_engine() -> (EngineCore<&'static str>, Model) {
+    let mut engine = overlap_engine(8, 4);
+    let mut model = Model::default();
+    let mut running = input(vec![1; 8], 20);
+    running.stop_token_ids = vec![99];
+    engine.submit(running).unwrap();
+    engine.step(&mut model).unwrap();
+    engine.submit(input(vec![5; 28], 2)).unwrap();
+    (engine, model)
+}
+
+#[test]
+fn a_waiting_request_kv_cannot_hold_does_not_stop_decode_overlap() {
+    let (mut engine, mut model) = kv_blocked_engine();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.token_indptr, [0, 1], "only the running request steps");
+    assert!(engine.retain_continuation(&plan));
+    for step in 0..3 {
+        let next = engine.continuation_plan().unwrap().unwrap();
+        assert_eq!(next.sequence_ids, plan.sequence_ids, "step {step}");
+        engine
+            .complete_continuing_step_with(&mut model, TokenRows::new(&[3 + step], &[0, 1]), Ok)
+            .unwrap();
+        assert!(engine.has_continuation(), "step {step}");
+    }
+}
+
+#[test]
+fn a_new_arrival_the_pool_can_hold_drains_the_continuation() {
+    let mut engine = overlap_engine(64, 4);
+    let mut model = Model::default();
+    engine.submit(input(vec![1; 8], 40)).unwrap();
+    engine.step(&mut model).unwrap();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert!(engine.retain_continuation(&plan));
+    // Populate the cached lease-readiness flag before a new request arrives so
+    // `has_continuation` must re-check admission outside the `OnceLock`.
+    assert!(engine.has_continuation());
+    engine.submit(input(vec![5; 8], 2)).unwrap();
+    assert!(!engine.has_continuation());
+    assert!(engine.continuation_plan().unwrap().is_none());
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
+        .unwrap();
+}
+
+#[test]
+fn a_new_arrival_the_pool_cannot_hold_leaves_the_continuation_in_place() {
+    let (mut engine, mut model) = kv_blocked_engine();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert!(engine.retain_continuation(&plan));
+    engine.continuation_plan().unwrap().unwrap();
+    engine.submit(input(vec![6; 28], 2)).unwrap();
+    engine
+        .complete_continuing_step_with(&mut model, TokenRows::new(&[3], &[0, 1]), Ok)
+        .unwrap();
+    assert!(engine.has_continuation());
+    assert!(engine.continuation_plan().unwrap().is_some());
+    engine
+        .complete_continuing_step_with(&mut model, TokenRows::new(&[4], &[0, 1]), Ok)
+        .unwrap();
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[5], &[0, 1]), Ok)
+        .unwrap();
+}
+
+#[test]
+fn pages_a_stop_frees_during_a_blocked_overlap_admit_the_waiting_request() {
+    let (mut engine, mut model) = kv_blocked_engine();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert!(engine.retain_continuation(&plan));
+    engine.continuation_plan().unwrap().unwrap();
+    let free_before = engine.cache_free_parent_count();
+    // The in-flight step samples the stop token. The row finishes logically,
+    // but its pages stay pinned for the successor already on the device.
+    engine
+        .complete_continuing_step_with(&mut model, TokenRows::new(&[99], &[0, 1]), Ok)
+        .unwrap();
+    assert!(!engine.has_continuation());
+    assert!(engine.continuation_plan().unwrap().is_none());
+    assert_eq!(engine.cache_free_parent_count(), free_before);
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[7], &[0, 1]), Ok)
+        .unwrap();
+    assert!(engine.cache_free_parent_count() > free_before);
+    let admitted = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    assert_eq!(
+        admitted.token_indptr,
+        [0, 28],
+        "the waiting prompt runs next"
+    );
+    engine
+        .complete_step_with(&mut model, TokenRows::new(&[6], &[0, 1]), Ok)
+        .unwrap();
+}
+
+#[test]
+fn blocked_overlap_with_retractions_matches_synchronous_output() {
+    let run = |overlap: bool| {
+        let mut engine = overlap_engine(10, 4);
+        engine.enable_metrics().unwrap();
+        let mut model = Model::default();
+        let requests: Vec<_> = (0..6u32)
+            .map(|index| {
+                engine
+                    .submit(input(vec![10 * (index + 1); 6 + index as usize], 14))
+                    .unwrap()
+            })
+            .collect();
+        if overlap {
+            let continued = run_overlapped(&mut engine, &mut model);
+            assert!(continued > 0, "the pressure workload never overlapped");
+        } else {
+            while engine.has_work() {
+                engine.step(&mut model).unwrap();
+            }
+        }
+        assert_eq!(engine.cache_free_parent_count(), Some(10));
+        let retracted = engine.metrics_snapshot().unwrap().retracted_requests;
+        engine.close(&mut model).unwrap();
+        let results = requests
+            .iter()
+            .map(|request| request.take_result().unwrap())
+            .collect::<Vec<_>>();
+        (results, retracted)
+    };
+    let (overlapped, retracted) = run(true);
+    assert!(retracted > 0, "the workload never retracted");
+    assert_eq!(overlapped, run(false).0);
+}
+
+fn paged_overlap_engine(block: u32, capacity: u32, max_running: usize) -> EngineCore<&'static str> {
+    EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    capacity,
+                    vec![KvGroupLayout::new(block, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 1,
+            ..Default::default()
+        },
+        max_running,
+        4096,
+        SchedulerConfig {
+            schedule_conservativeness: 0.0,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_continuation_lease_ends_at_its_owned_pages_and_the_chain_drains() {
+    let mut engine = paged_overlap_engine(128, 64, 4);
+    let mut model = Model::default();
+    let request = engine.submit(input(vec![1; 100], 400)).unwrap();
+    engine.step(&mut model).unwrap();
+    let plan = engine
+        .prepare_overlap_step(&mut model, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.cache_groups[0].block_indptr, [0, 2]);
+    assert!(engine.retain_continuation(&plan));
+    let mut output = model.forward(plan).unwrap();
+    let mut chain = 0;
+    while engine.has_continuation() {
+        let mut next = engine.continuation_plan().unwrap().unwrap();
+        next.token_ids = vec![*output.view().row(0).last().unwrap()];
+        let following = model.forward(next).unwrap();
+        engine
+            .complete_continuing_step_with(&mut model, Ok(output.view()), Ok)
+            .unwrap();
+        output = following;
+        chain += 1;
+    }
+    // The lease ends at its last owned page boundary, 256 tokens in. Decoding
+    // starts near token 101, so the chain runs about 155 steps; 60 is the
+    // smallest span.
+    assert!(
+        (60..=156).contains(&chain),
+        "the chain ran {chain} continuations"
+    );
+    assert!(engine.continuation_plan().unwrap().is_none());
+    engine
+        .complete_step_with(&mut model, Ok(output.view()), Ok)
+        .unwrap();
+    // The next step leases again and a second chain follows.
+    assert!(run_overlapped(&mut engine, &mut model) > chain);
+    assert_eq!(request.take_result().unwrap().len(), 400);
+    assert_eq!(engine.cache_free_parent_count(), Some(64));
+}
+
+#[test]
+fn a_continuation_lease_steps_down_from_a_full_page_as_the_pool_tightens() {
+    // Pages leased to the first overlapped decode step, by prompt length and
+    // pool size, with 128-token pages.
+    for (prompt, capacity, pages) in [
+        // A spare page is available: a full page of look-ahead crosses two
+        // boundaries from the last position of a page.
+        (127, 64, 3),
+        // No spare page: the 32-token span still crosses one boundary.
+        (127, 2, 2),
+        (100, 2, 2),
+        // Nothing spare: the narrow lease stays inside the owned page.
+        (100, 1, 1),
+    ] {
+        let mut engine = paged_overlap_engine(128, capacity, 4);
+        let mut model = Model::default();
+        engine.submit(input(vec![1; prompt], 400)).unwrap();
+        engine.step(&mut model).unwrap();
+        let plan = engine
+            .prepare_overlap_step(&mut model, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan.cache_groups[0].block_indptr,
+            [0, pages],
+            "prompt {prompt}, {capacity} pages"
+        );
+    }
+}
+
+#[test]
+fn retraction_between_bounded_leases_matches_synchronous_output() {
+    let run = |overlap: bool| {
+        let mut engine = paged_overlap_engine(16, 30, 8);
+        engine.enable_metrics().unwrap();
+        let mut model = Model::default();
+        let requests: Vec<_> = (0..6u32)
+            .map(|index| {
+                engine
+                    .submit(input(vec![10 * (index + 1); 20 + index as usize], 150))
+                    .unwrap()
+            })
+            .collect();
+        let continued = if overlap {
+            run_overlapped(&mut engine, &mut model)
+        } else {
+            while engine.has_work() {
+                engine.step(&mut model).unwrap();
+            }
+            0
+        };
+        assert_eq!(engine.cache_free_parent_count(), Some(30));
+        let retracted = engine.metrics_snapshot().unwrap().retracted_requests;
+        engine.close(&mut model).unwrap();
+        let results = requests
+            .iter()
+            .map(|request| request.take_result().unwrap())
+            .collect::<Vec<_>>();
+        (results, retracted, continued)
+    };
+    let (overlapped, retracted, continued) = run(true);
+    assert!(retracted > 0, "the workload never retracted");
+    assert!(continued > 0, "the workload never overlapped");
+    assert_eq!(overlapped, run(false).0);
+}
+
+fn pressure_engine(
+    capacity: u32,
+    max_running: usize,
+    conservativeness: f64,
+    prefix_cache: bool,
+) -> EngineCore<&'static str> {
+    pressure_engine_with_context(capacity, max_running, 64, conservativeness, prefix_cache)
+}
+
+fn pressure_engine_with_context(
+    capacity: u32,
+    max_running: usize,
+    context: u32,
+    conservativeness: f64,
+    prefix_cache: bool,
+) -> EngineCore<&'static str> {
+    EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    capacity,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        max_running,
+        context,
+        SchedulerConfig {
+            schedule_conservativeness: conservativeness,
+            ..Default::default()
+        },
+        prefix_cache,
+    )
+    .unwrap()
+}
+
+fn complete_with_next_tokens(
+    engine: &mut EngineCore<&'static str>,
+    model: &mut Model,
+    plan: &ExecutionPlan<&'static str>,
+) {
+    let tokens = plan
+        .token_indptr
+        .windows(2)
+        .map(|range| plan.token_ids[range[1] as usize - 1] + 1)
+        .collect::<Vec<_>>();
+    let offsets = (0..=tokens.len() as u32).collect::<Vec<_>>();
+    engine
+        .complete_step_with(model, TokenRows::new(&tokens, &offsets), Ok)
+        .unwrap();
+}
+
+/// Two long decoders outgrow the pool. Returns the plan that handled the first
+/// retraction, with the ratio before and after it.
+fn first_running_retraction(
+    engine: &mut EngineCore<&'static str>,
+    model: &mut Model,
+    late_request: Option<(usize, Submission<&'static str>)>,
+) -> (f64, f64, ExecutionPlan<&'static str>) {
+    let mut late_request = late_request;
+    for step in 0..200 {
+        if late_request.as_ref().is_some_and(|(at, _)| *at == step) {
+            engine.submit(late_request.take().unwrap().1).unwrap();
+        }
+        let before = engine.new_token_ratio();
+        let retracted = engine.metrics_snapshot().unwrap().retracted_requests;
+        let plan = engine.prepare_step(model, None).unwrap().unwrap();
+        if engine.metrics_snapshot().unwrap().retracted_requests > retracted {
+            return (before, engine.new_token_ratio(), plan);
+        }
+        complete_with_next_tokens(engine, model, &plan);
+    }
+    panic!("the pool never forced a retraction");
+}
+
+#[test]
+fn running_retraction_keeps_waiting_rows_out_of_the_retry_and_raises_the_ratio() {
+    let mut engine = pressure_engine_with_context(40, 2, 512, 0.0, false);
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    // The limit is large enough that observed progress stays well below the
+    // clamp, so only `running_only` keeps the waiting request out of the retry.
+    let first = engine.submit(input(vec![1; 8], 200)).unwrap();
+    let second = engine.submit(input(vec![50; 8], 200)).unwrap();
+    let (before, after, plan) =
+        first_running_retraction(&mut engine, &mut model, Some((2, input(vec![90; 4], 2))));
+    // Freeing the victim leaves room for the small waiting request, but
+    // admitting it would trade one running request for another every step.
+    assert_eq!(plan.phase, resin_core::Phase::Decode);
+    assert_eq!(plan.sequence_ids, [second.id()]);
+    assert!(!first.done());
+    assert_eq!(engine.metrics_snapshot().unwrap().retracted_requests, 1);
+    assert_eq!(before, 0.0);
+    assert!(after > 0.0 && after < 0.8, "{after}");
+}
+
+/// Runs the engine until it is idle. Returns the step of the first running
+/// retraction, the ratio just before it, and the retractions in the burst.
+fn run_burst(
+    engine: &mut EngineCore<&'static str>,
+    model: &mut Model,
+    requests: Vec<Submission<&'static str>>,
+) -> (Option<usize>, f64, u64) {
+    let retracted_before = engine.metrics_snapshot().unwrap().retracted_requests;
+    for request in requests {
+        engine.submit(request).unwrap();
+    }
+    let mut first = None;
+    let mut ratio_before_first = f64::NAN;
+    let mut retracted = retracted_before;
+    for step in 0..2000 {
+        if !engine.has_work() {
+            break;
+        }
+        let ratio = engine.new_token_ratio();
+        let plan = engine.prepare_step(model, None).unwrap().unwrap();
+        let total = engine.metrics_snapshot().unwrap().retracted_requests;
+        if total > retracted && first.is_none() {
+            first = Some(step);
+            ratio_before_first = ratio;
+        }
+        retracted = total;
+        complete_with_next_tokens(engine, model, &plan);
+    }
+    assert!(!engine.has_work(), "the burst never finished");
+    (first, ratio_before_first, retracted - retracted_before)
+}
+
+#[test]
+fn zero_conservativeness_second_burst_behaves_like_the_first_after_a_retraction() {
+    // At conservativeness 0 the initial ratio, its floor and its decay step
+    // are all 0. A retraction raises the ratio, and it must still decay back
+    // to 0 so the next burst is admitted without the decode-headroom floor.
+    let mut engine = pressure_engine_with_context(40, 2, 512, 0.0, false);
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    let burst = || vec![input(vec![1; 8], 100), input(vec![50; 8], 100)];
+
+    let (first_step, first_ratio, first_retractions) = run_burst(&mut engine, &mut model, burst());
+    assert!(first_retractions > 0, "the first burst must retract");
+    assert_eq!(first_ratio, 0.0);
+
+    // A solo request fits the pool, so these steps only decay the ratio.
+    for _ in 0..8 {
+        let (retracted_at, _, retractions) =
+            run_burst(&mut engine, &mut model, vec![input(vec![9; 8], 100)]);
+        assert_eq!((retracted_at, retractions), (None, 0));
+    }
+    assert_eq!(engine.new_token_ratio(), 0.0);
+
+    let (second_step, second_ratio, second_retractions) =
+        run_burst(&mut engine, &mut model, burst());
+    assert_eq!(second_ratio, 0.0);
+    assert_eq!(
+        (second_step, second_retractions),
+        (first_step, first_retractions)
+    );
+}
+
+#[test]
+fn successive_running_retractions_never_lower_the_ratio() {
+    // Staggered requests with varied output limits (a fixed LCG keeps the
+    // workload deterministic). The second retraction's survivors have a
+    // lower generated/limit ratio than the first's, so recomputing the ratio
+    // from them would drop it from 0.240 to 0.225.
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    12,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        4,
+        512,
+        SchedulerConfig {
+            schedule_conservativeness: 0.0,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    let mut state = 8u64;
+    let mut random = |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    let mut retractions = Vec::new();
+    let mut retracted = 0;
+    for step in 0..600 {
+        if step % 7 == 0 && step < 70 {
+            let prompt = 4 + random(8) as usize;
+            let limit = 10 + random(190) as usize;
+            engine
+                .submit(input(vec![1 + step as u32; prompt], limit))
+                .unwrap();
+        }
+        if !engine.has_work() {
+            break;
+        }
+        let before = engine.new_token_ratio();
+        // Late requests can outgrow the tiny pool, which ends the workload.
+        let Ok(Some(plan)) = engine.prepare_step(&mut model, None) else {
+            break;
+        };
+        let total = engine.metrics_snapshot().unwrap().retracted_requests;
+        if total > retracted {
+            retractions.push((before, engine.new_token_ratio()));
+            retracted = total;
+        }
+        complete_with_next_tokens(&mut engine, &mut model, &plan);
+    }
+    assert!(retractions.len() >= 2, "{retractions:?}");
+    for (before, after) in retractions {
+        assert!(after >= before, "ratio fell from {before} to {after}");
+    }
+}
+
+#[test]
+fn waiting_miss_retracts_an_idle_prefix_holder_and_leaves_running_work_alone() {
+    let mut engine = pressure_engine(16, 4, 0.0, true);
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+    let seed = engine.submit(input(vec![1; 8], 1)).unwrap();
+    while !seed.done() {
+        engine.step(&mut model).unwrap();
+    }
+    let decoder = engine.submit(input((100..148).collect(), 10)).unwrap();
+    engine.step(&mut model).unwrap();
+    engine.step(&mut model).unwrap();
+    // The holder pins the seeded prefix pages outside the admission estimate.
+    let mut holder_prompt = vec![1; 8];
+    holder_prompt.push(99);
+    let holder = engine.submit(input(holder_prompt, 2)).unwrap();
+    assert_eq!(holder.cached_tokens(), 8);
+    let mut fresh = input((200..216).collect(), 2);
+    fresh.priority = 1;
+    let fresh = engine.submit(fresh).unwrap();
+
+    let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    // Plain retraction of the miss would have retried with the running
+    // decoder alone, leaving the higher-priority request waiting.
+    assert_eq!(plan.sequence_ids, [fresh.id()]);
+    assert_eq!(engine.metrics_snapshot().unwrap().retracted_requests, 1);
+    complete_with_next_tokens(&mut engine, &mut model, &plan);
+    assert!(!decoder.done() && !holder.done());
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(decoder.take_result().unwrap().len(), 10);
+}
+
+#[derive(Debug)]
+struct PendingStorageOp;
+
+impl PrefixStorageOperation for PendingStorageOp {
+    fn poll(&mut self, _wait: bool) -> Option<u32> {
+        None
+    }
+}
+
+#[derive(Debug)]
+struct PendingStorage;
+
+impl PrefixStorage for PendingStorage {
+    fn lookup(&mut self, _key: &PrefixKey<'_>, _checkpoint_alignment: u32) -> StorageOp {
+        Box::new(PendingStorageOp)
+    }
+
+    fn transfer(
+        &mut self,
+        _key: &PrefixKey<'_>,
+        _groups: &[PrefixStorageGroup],
+        _load: bool,
+    ) -> StorageOp {
+        Box::new(PendingStorageOp)
+    }
+}
+
+#[test]
+fn capacity_failure_is_reported_by_the_cohort_preflight_without_partial_growth() {
+    let mut engine = pressure_engine(6, 2, 0.0, false);
+    let mut model = Model::default();
+    let request = engine.submit(input(vec![1; 8], 40)).unwrap();
+    while let Some(plan) = engine.prepare_step(&mut model, None).unwrap() {
+        complete_with_next_tokens(&mut engine, &mut model, &plan);
+    }
+    assert!(request.done());
+    assert_eq!(engine.cache_free_parent_count(), Some(6));
+    let error = request.take_result().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Memory);
+    let message = error.to_string();
+    assert!(
+        message.contains("not enough KV cache")
+            && message.contains("lacks capacity for the scheduled batch"),
+        "{message}"
+    );
+}
+
+#[test]
+fn cohort_preflight_avoids_partial_row_growth_when_storage_is_pending() {
+    let mut engine = pressure_engine(3, 4, 0.0, true);
+    let mut model = Model::default();
+    let first = engine.submit(input(vec![1; 4], 4)).unwrap();
+    let second = engine.submit(input(vec![2; 4], 4)).unwrap();
+    let plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    assert_eq!(plan.sequence_ids.len(), 2);
+    complete_with_next_tokens(&mut engine, &mut model, &plan);
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
+
+    engine
+        .set_prefix_storage(
+            Box::new(PendingStorage),
+            NonZeroUsize::new(1).unwrap(),
+            PrefixStoragePolicy::WriteThrough,
+        )
+        .unwrap();
+    let _waiting = engine.submit(input(vec![3; 5], 2)).unwrap();
+
+    // Both running rows need +1 page while only 1 page is free. The cohort
+    // preflight must fail before growing the first row so returning Ok(None)
+    // while storage is pending does not leak a page onto it.
+    assert!(engine.prepare_step(&mut model, None).unwrap().is_none());
+    assert_eq!(engine.cache_free_parent_count(), Some(1));
+    assert!(!first.done() && !second.done());
 }

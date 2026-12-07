@@ -127,6 +127,11 @@ const INITIAL_NEW_TOKEN_RATIO: f64 = 0.7;
 const MIN_NEW_TOKEN_RATIO_FACTOR: f64 = 0.14;
 const NEW_TOKEN_RATIO_DECAY_STEPS: f64 = 600.0;
 const RETRACTION_DECODE_HEADROOM: usize = 20;
+/// Decode steps of progress in the fallback continuation lease. The first
+/// choice is a full history page per row. A saturated pool lacks a free page
+/// for nearly every row then, so the lease shrinks to this span, which only
+/// needs a page for rows within this many tokens of a page boundary.
+const CONTINUATION_LEASE_TOKENS: u64 = 32;
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
@@ -432,6 +437,10 @@ impl<P> Request<P> {
 
     fn sample_at_prefill_end(&self) -> bool {
         self.max_output_tokens > 0 && self.generated.is_empty()
+    }
+
+    fn remaining_output_tokens(&self) -> usize {
+        self.max_output_tokens.saturating_sub(self.generated.len())
     }
 
     /// Check the frozen row both before execution and before committing progress.
@@ -1125,15 +1134,15 @@ impl<P: Clone> EngineCore<P> {
     }
 
     pub fn has_continuation(&self) -> bool {
-        self.scheduler.is_empty()
-            && self.in_flight.as_ref().is_some_and(|batch| {
-                batch.continuation.as_ref().is_some_and(|continuation| {
-                    continuation.issued.is_none()
-                        && *continuation
-                            .ready
-                            .get_or_init(|| self.can_continue(batch, &continuation.plan))
-                })
+        self.in_flight.as_ref().is_some_and(|batch| {
+            batch.continuation.as_ref().is_some_and(|continuation| {
+                continuation.issued.is_none()
+                    && self.admission_blocked()
+                    && *continuation
+                        .ready
+                        .get_or_init(|| self.can_continue(batch, &continuation.plan))
             })
+        })
     }
 
     /// Harvest an enqueued result using the same atomic commit as synchronous execution.
@@ -1221,12 +1230,9 @@ impl<P: Clone> EngineCore<P> {
             );
         let context_limit = u64::from(self.context_length.get());
         for row in &batch.rows {
-            let remaining = row
-                .request
-                .max_output_tokens
-                .saturating_sub(row.request.generated.len()) as u64;
+            let remaining = row.request.remaining_output_tokens() as u64;
             let write_end = u64::from(row.scheduled.token_start()) + two_step_writes;
-            if row.terminal || remaining <= 2 * maximum || write_end > context_limit {
+            if row.terminal || remaining <= maximum || write_end > context_limit {
                 return false;
             }
         }
@@ -1240,6 +1246,67 @@ impl<P: Clone> EngineCore<P> {
                 checkpoint_alignment,
             )
         })
+    }
+
+    /// True when no waiting request can join the next step, so a decode batch
+    /// may stay ahead of its harvest. Every running request must already be in
+    /// the in-flight batch; otherwise the next step would dispatch the rest.
+    ///
+    /// The scheduler applies the same estimate when it admits work. A request
+    /// the estimate rejects stays out until a row finishes or the estimate
+    /// shrinks, and neither happens between enqueue and harvest: finished rows
+    /// keep their pages until the following step completes, and a retraction
+    /// only happens while preparing a step. A new arrival, a stop token, a
+    /// storage hit or the decaying `new_token_ratio` makes this return false,
+    /// which drains the chain before the next admission.
+    fn admission_blocked(&self) -> bool {
+        if !self.storage_waiting.is_empty() {
+            return false;
+        }
+        if self.scheduler.is_empty() {
+            return true;
+        }
+        let Some(batch) = &self.in_flight else {
+            return false;
+        };
+        let Some(resources) = &self.kv_resources else {
+            return false;
+        };
+        if self.scheduler.iter().any(Schedulable::is_running) {
+            return false;
+        }
+        let running = || {
+            batch
+                .rows
+                .iter()
+                .filter(|row| !row.terminal)
+                .map(|row| &row.request)
+        };
+        let running_count = running().count();
+        if running_count == 0 {
+            return false;
+        }
+        if running_count >= self.scheduler.max_running_requests() {
+            return true;
+        }
+        let running_key = running().next().and_then(Schedulable::batch_key);
+        let Some(candidate) = self.scheduler.first_waiting(|request| {
+            request.phase() == Phase::Prefill && request.batch_key() == running_key
+        }) else {
+            return true;
+        };
+        let mut estimate = resources.admission_estimate();
+        for request in running() {
+            if estimate
+                .include(request.cache.as_ref(), self.estimated_context(request))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        estimate
+            .include(candidate.cache.as_ref(), self.estimated_context(candidate))
+            .is_ok_and(|parents| parents > u64::from(resources.parent_capacity()))
     }
 
     /// Issue one successor from the current writer lease. The host uses the
@@ -1364,14 +1431,34 @@ impl<P: Clone> EngineCore<P> {
         overlap: bool,
     ) -> Result<Option<(Batch<P>, ExecutionPlan<P>)>> {
         self.raise_if_open()?;
+        // After a capacity miss, waiting requests stay out of this dispatch so
+        // admitting them cannot evict work that already holds KV pages.
+        let mut running_only = false;
         loop {
             self.poll_storage(false)?;
             if self.scheduler.is_empty() {
                 return Ok(None);
             }
 
-            let (scheduled_rows, selection, mut decode_reservation_lookahead) = {
-                let (selected_requests, mut selection) = self.selected_cohort()?;
+            let (
+                scheduled_rows,
+                selection,
+                mut decode_reservation_lookahead,
+                bounded_lookahead,
+                scheduled_has_waiting,
+                has_running,
+            ) = {
+                let running_count = self
+                    .scheduler
+                    .iter()
+                    .filter(|request| request.is_running())
+                    .count();
+                let has_running = running_count > 0;
+                let (selected_requests, mut selection) = if running_only {
+                    self.scheduler.selected_running()
+                } else {
+                    self.selected_cohort()?
+                };
                 if selected_requests.is_empty() {
                     return Ok(None);
                 }
@@ -1401,20 +1488,35 @@ impl<P: Clone> EngineCore<P> {
                 }
                 selection.truncate(scheduled_rows.len());
                 let maximum = u64::from(self.runner_config.max_accepted_per_step);
+                let scheduled_has_waiting = selected_requests[..scheduled_rows.len()]
+                    .iter()
+                    .any(|request| !request.is_running());
+                // A continuation needs every running row in this cohort and
+                // nothing admissible waiting. A cohort that holds all running
+                // rows and no waiting request got here because admission found
+                // no room, so the waiting requests are blocked. Otherwise a
+                // wide lease would only strand one idle page per row. After a
+                // capacity miss the retry cohort holds only running rows, so
+                // admissible waiting requests may remain; `admission_blocked`
+                // rechecks, and the extra lease then idles for one step.
+                let leaves_only_blocked_waiting = if scheduled_has_waiting {
+                    scheduled_rows.len() == self.scheduler.len()
+                } else {
+                    scheduled_rows.len() == running_count
+                };
                 let reserve_continuation = overlap
                     && self.runner_config.cache_layout.is_some()
+                    && leaves_only_blocked_waiting
+                    && self.storage_waiting.is_empty()
                     && scheduled_rows
                         .iter()
                         .zip(&selected_requests)
                         .all(|(row, request)| {
                             row.phase == Phase::Decode
-                                && request
-                                    .max_output_tokens
-                                    .saturating_sub(request.generated.len())
-                                    as u64
-                                    > 2 * maximum
+                                && request.remaining_output_tokens() as u64 > maximum
                         });
-                let lookahead = if reserve_continuation {
+                let narrow = self.runner_config.decode_write_lookahead();
+                let (lookahead, bounded_lookahead) = if reserve_continuation {
                     let layout = self.runner_config.cache_layout.as_ref().unwrap();
                     let writes = u64::from(self.runner_config.decode_write_tokens().unwrap());
                     let page = layout
@@ -1424,21 +1526,18 @@ impl<P: Clone> EngineCore<P> {
                         .map(|group| u64::from(group.block_tokens().get()))
                         .max()
                         .unwrap_or(0);
-                    // Reserve one history page of progress plus the two-step
-                    // physical write envelope. The plan's actual CSR, rather than
-                    // a second runner setting, authenticates the resulting lease.
-                    let mut span = page + maximum + writes;
+                    // The widest lease any row and cache group can use. The
+                    // plan's actual CSR, rather than a second runner setting,
+                    // authenticates the resulting lease.
+                    let mut cap = u64::MAX;
                     for group in layout.groups() {
                         if let Some(limit) = group.max_write_tokens() {
-                            span = span.min(u64::from(limit.get()));
+                            cap = cap.min(u64::from(limit.get()));
                         }
                     }
                     for (row, request) in scheduled_rows.iter().zip(&selected_requests) {
-                        let remaining = request
-                            .max_output_tokens
-                            .saturating_sub(request.generated.len())
-                            as u64;
-                        span = span
+                        let remaining = request.remaining_output_tokens() as u64;
+                        cap = cap
                             .min(u64::from(
                                 self.context_length.get().saturating_sub(row.token_start()),
                             ))
@@ -1450,19 +1549,33 @@ impl<P: Clone> EngineCore<P> {
                                 // Every advertised page is pinned in full. Keep
                                 // its rounded tail inside the WINDOW write guard.
                                 let end = (start + u64::from(limit.get())) / block * block;
-                                span = span.min(end.saturating_sub(start));
+                                cap = cap.min(end.saturating_sub(start));
                             }
                         }
                     }
-                    if span >= maximum + writes {
-                        (span - 1) as u32
-                    } else {
-                        self.runner_config.decode_write_lookahead()
-                    }
+                    // Progress covered by the lease, plus the two-step write
+                    // envelope.
+                    let lease = |progress: u64| {
+                        let span = (progress + maximum + writes).min(cap);
+                        (span >= maximum + writes).then(|| (span - 1) as u32)
+                    };
+                    // Prefer a full history page. A saturated pool cannot give
+                    // every row a spare page, so a shorter span is the fallback.
+                    let full = lease(page).unwrap_or(narrow);
+                    let bounded = lease(page.min(CONTINUATION_LEASE_TOKENS))
+                        .filter(|&bounded| bounded < full);
+                    (full, bounded)
                 } else {
-                    self.runner_config.decode_write_lookahead()
+                    (narrow, None)
                 };
-                (scheduled_rows, selection, lookahead)
+                (
+                    scheduled_rows,
+                    selection,
+                    lookahead,
+                    bounded_lookahead,
+                    scheduled_has_waiting,
+                    has_running,
+                )
             };
             let batch_id = self.next_batch_id;
             self.next_batch_id = self
@@ -1488,25 +1601,63 @@ impl<P: Clone> EngineCore<P> {
             let mut capacity_miss = None;
             let plan = (|| {
                 if let Some(resources) = self.kv_resources.as_mut() {
-                    if decode_reservation_lookahead > self.runner_config.decode_write_lookahead() {
-                        let requests = scheduled
+                    let narrow = self.runner_config.decode_write_lookahead();
+                    let contexts_for = |decode_lookahead: u32| {
+                        scheduled
                             .iter()
                             .zip(&scheduled_rows)
                             .map(|(request, row)| {
+                                let end = row.token_end().expect("validated scheduled range");
+                                let lookahead = if row.phase == Phase::Decode {
+                                    decode_lookahead
+                                } else {
+                                    0
+                                };
                                 (
                                     request
                                         .cache
                                         .as_ref()
                                         .expect("managed request has cache state"),
                                     row.token_start(),
-                                    row.token_end().expect("validated scheduled range")
-                                        + decode_reservation_lookahead,
+                                    end + lookahead,
                                 )
                             })
-                            .collect::<Vec<_>>();
-                        if !resources.can_ensure_contexts(&requests)? {
-                            decode_reservation_lookahead =
-                                self.runner_config.decode_write_lookahead();
+                            .collect::<Vec<_>>()
+                    };
+                    // Full page, then the bounded span, then the narrow lease.
+                    // Check the whole cohort before growing any row, so a late
+                    // miss cannot leave pages attached to an earlier row.
+                    let mut verified = false;
+                    if decode_reservation_lookahead > narrow {
+                        if resources
+                            .can_ensure_contexts(&contexts_for(decode_reservation_lookahead))?
+                        {
+                            verified = true;
+                        } else if let Some(bounded) = bounded_lookahead
+                            && resources.can_ensure_contexts(&contexts_for(bounded))?
+                        {
+                            decode_reservation_lookahead = bounded;
+                            verified = true;
+                        } else {
+                            decode_reservation_lookahead = narrow;
+                        }
+                    }
+                    if !verified {
+                        let required = contexts_for(decode_reservation_lookahead);
+                        while !resources.can_ensure_contexts(&required)? {
+                            if !resources.evict_one_prefix()? {
+                                let culprit = (0..required.len())
+                                    .find(|&index| {
+                                        resources
+                                            .can_ensure_contexts(&required[..=index])
+                                            .is_ok_and(|fits| !fits)
+                                    })
+                                    .unwrap_or(required.len() - 1);
+                                capacity_miss = Some(scheduled[culprit].id);
+                                return Err(Error::memory(
+                                    "cache pool lacks capacity for the scheduled batch",
+                                ));
+                            }
                         }
                     }
                     for (request, row) in scheduled.iter_mut().zip(&scheduled_rows) {
@@ -1591,7 +1742,20 @@ impl<P: Clone> EngineCore<P> {
                         if self.storage_pending() {
                             return Ok(None);
                         }
-                        if self.retract_one(runner)? {
+                        if scheduled_has_waiting && has_running {
+                            if self.retract_one_matching(runner, false)? {
+                                continue;
+                            }
+                            // No test reaches this for single-group layouts: `AdmissionEstimate`
+                            // floors at owned pages, so once idle holders are retracted the
+                            // estimate covers the real need. Kept for estimate/allocator divergence.
+                            self.update_new_token_ratio_after_retraction();
+                            running_only = true;
+                            continue;
+                        }
+                        if self.retract_one_matching(runner, true)? {
+                            running_only =
+                                self.scheduler.iter().any(|request| request.is_running());
                             continue;
                         }
                         // No other owner can make room. Retire only the request
@@ -1728,9 +1892,7 @@ impl<P: Clone> EngineCore<P> {
                 committed_token_ids.push(token_ids);
                 continue;
             }
-            let remaining = request
-                .max_output_tokens
-                .saturating_sub(request.generated.len());
+            let remaining = request.remaining_output_tokens();
             let mut committed = 0;
             let mut finished = false;
             for (token_index, &token_id) in token_ids.iter().take(remaining).enumerate() {
@@ -2094,20 +2256,43 @@ impl<P: Clone> EngineCore<P> {
         Ok(())
     }
 
+    /// Tokens a running request may still write before it can finish a block.
+    fn decode_headroom_tokens(&self) -> usize {
+        let block = self
+            .runner_config
+            .cache_layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .groups()
+                    .iter()
+                    .filter(|group| !group.is_recurrent())
+                    .map(|group| group.block_tokens().get() as usize)
+                    .max()
+                    .unwrap_or(1)
+            })
+            .unwrap_or(1);
+        block.saturating_add(self.runner_config.decode_write_lookahead() as usize)
+    }
+
     fn estimated_context(&self, request: &Request<P>) -> u32 {
-        let future_inputs = request.max_output_tokens.saturating_sub(1);
-        let estimated_future = ((future_inputs as f64) * self.new_token_ratio).ceil() as usize;
-        let estimate = request
-            .prompt
-            .len()
+        let prefill_length = request
+            .prefill_length()
+            .expect("active request length is valid") as usize;
+        let remaining_inputs = request
+            .max_output_tokens
+            .saturating_sub(1)
+            .saturating_sub(request.generated.len().saturating_sub(1));
+        let mut estimated_future =
+            ((remaining_inputs as f64) * self.new_token_ratio).ceil() as usize;
+        if request.is_running() && self.new_token_ratio > 0.0 && remaining_inputs > 0 {
+            let max_writes = remaining_inputs
+                .saturating_add(self.runner_config.decode_write_lookahead() as usize);
+            estimated_future = estimated_future.max(self.decode_headroom_tokens().min(max_writes));
+        }
+        prefill_length
             .saturating_add(estimated_future)
-            .max(
-                request
-                    .prefill_length()
-                    .expect("active request length is valid") as usize,
-            )
-            .min(self.context_length.get() as usize);
-        estimate as u32
+            .min(self.context_length.get() as usize) as u32
     }
 
     fn admission_prefix_len(&self, selected: &[&Request<P>]) -> Result<usize> {
@@ -2160,16 +2345,30 @@ impl<P: Clone> EngineCore<P> {
                 )
             },
         );
-        self.new_token_ratio = if count == 0 {
+        let observed = if count == 0 {
             self.scheduler_config.initial_new_token_ratio()
         } else {
             ((generated.saturating_add(RETRACTION_DECODE_HEADROOM * count)) as f64
                 / limits.saturating_add(1) as f64)
                 .min(1.0)
         };
+        // A retraction only ever makes admission more conservative.
+        if observed > self.new_token_ratio {
+            self.new_token_ratio = observed;
+            if self.scheduler_config.initial_new_token_ratio() == 0.0 {
+                // The configured decay is 0 here, so derive one that returns
+                // the raised ratio to its floor over the usual number of steps.
+                self.new_token_ratio_decay = (self.new_token_ratio - self.minimum_new_token_ratio)
+                    / NEW_TOKEN_RATIO_DECAY_STEPS;
+            }
+        }
     }
 
-    fn retract_one(&mut self, runner: &mut impl Runner<P>) -> Result<bool> {
+    fn retract_one_matching(
+        &mut self,
+        runner: &mut impl Runner<P>,
+        allow_running: bool,
+    ) -> Result<bool> {
         let running_count = self
             .scheduler
             .iter()
@@ -2182,7 +2381,8 @@ impl<P: Clone> EngineCore<P> {
             .enumerate()
             .filter(|(_, request)| {
                 request.cache.as_ref().is_some_and(|pages| {
-                    resources.reclaimable(pages) && (!request.is_running() || running_count > 1)
+                    resources.reclaimable(pages)
+                        && (!request.is_running() || (allow_running && running_count > 1))
                 })
             })
             // Waiting prefix hits can pin pages outside admission estimates.
@@ -2199,8 +2399,9 @@ impl<P: Clone> EngineCore<P> {
             return Ok(false);
         };
         let mut request = self.scheduler.remove(index);
+        let was_running = request.is_running();
 
-        if request.is_running()
+        if was_running
             && let Err(error) = execution_call("release", || runner.release(&[request.id]))
         {
             self.scheduler.restore(index, request);
@@ -2230,7 +2431,9 @@ impl<P: Clone> EngineCore<P> {
             metrics.retract();
         }
         self.scheduler.requeue_retracted(request);
-        self.update_new_token_ratio_after_retraction();
+        if was_running {
+            self.update_new_token_ratio_after_retraction();
+        }
         Ok(true)
     }
 
