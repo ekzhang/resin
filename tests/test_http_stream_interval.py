@@ -24,7 +24,7 @@ class Recipe:
     tokenizer = None
     stop_token_ids = []
 
-    def __init__(self, pieces, *, eos=None, silent=()):
+    def __init__(self, pieces, *, eos=None, silent=(), reasoning=()):
         backend = _byte_tokenizer()
         backend.add_tokens(pieces)
         self.tokenizer = resin.recipe.Tokenizer(backend)
@@ -33,12 +33,18 @@ class Recipe:
         self.eos = self.tokenizer.token_to_id(eos) if eos else None
         self.stop_token_ids = [] if self.eos is None else [self.eos]
         self.silent = silent
+        self.reasoning = set(reasoning)
 
     def render(self, messages, *, tools=(), options=None):
         return resin.recipe.RenderedPrompt([0])
 
     def create_parser(self, prompt):
-        pieces, eos, silent = self.pieces, self.eos, self.silent
+        pieces, eos, silent, reasoning = (
+            self.pieces,
+            self.eos,
+            self.silent,
+            self.reasoning,
+        )
 
         class Parser:
             position = 0
@@ -49,12 +55,16 @@ class Recipe:
                     position, self.position = self.position, self.position + 1
                     if token != eos and pieces[token] not in silent:
                         text = pieces[token]
-                        length = len(text.encode())
-                        output.append(
-                            resin.recipe.TextDelta(
-                                text, token_spans=[(position, 0, length, 0, length)]
+                        if text in reasoning:
+                            output.append(resin.recipe.ReasoningDelta(text))
+                        else:
+                            length = len(text.encode())
+                            output.append(
+                                resin.recipe.TextDelta(
+                                    text,
+                                    token_spans=[(position, 0, length, 0, length)],
+                                )
                             )
-                        )
                 return output
 
         return Parser()
@@ -231,6 +241,27 @@ def test_raw_only_flushes_never_consume_the_first_semantic_output():
         assert_scores(output, recipe.ids)
 
 
+def test_silent_first_token_sends_one_empty_chunk_and_later_silent_tokens_none():
+    with session_case(["~"] * 2 + ["a"], 1, silent=("~",)) as (
+        session,
+        engine,
+        _,
+        _,
+    ):
+        admit_and_wait(session, admission("silent", 3))
+        steps = [tick(session, engine) for _ in range(3)]
+        types = [
+            [
+                event["type"]
+                for _, event in step
+                if event["type"] in ("silent_first_token", "text_delta")
+            ]
+            for step in steps
+        ]
+        assert types == [["silent_first_token"], [], ["text_delta"]]
+        assert [data["delta"] for _, data in text_events(steps[2])] == ["a"]
+
+
 def test_native_session_rejects_zero_interval():
     recipe = Recipe(["a"])
     engine = Engine(Runner([[recipe.ids[0]]]))
@@ -383,3 +414,27 @@ def test_actual_sse_delivery_batches_text_and_preserves_full_response(api, monke
                 assert not engine.poisoned and errors == []
     if results:
         assert all(result == results[0] for result in results)
+
+
+def test_silent_first_token_adds_one_empty_chunk_on_openai_chat_stream():
+    recipe = Recipe(["~", "plan", "ok"], silent=("~",), reasoning=("plan",))
+    script = [[token] for token in recipe.ids]
+
+    # OpenAI streaming chat gets one empty content delta after the role chunk.
+    with lifecycle.running_server(Runner(script), recipe) as (_, _, _, errors, base, _):
+        body = {
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 3,
+            "stream": True,
+        }
+        with request(base, "/v1/chat/completions", body) as response:
+            chunks = events(io.BytesIO(response.read()))
+        deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
+        assert deltas[:4] == [
+            {"role": "assistant", "content": ""},
+            {"content": ""},
+            {"reasoning_content": "plan"},
+            {"content": "ok"},
+        ]
+        assert errors == []

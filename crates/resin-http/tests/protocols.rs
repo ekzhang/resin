@@ -1494,3 +1494,472 @@ async fn responses_keep_output_indices_when_text_precedes_multiple_tool_calls() 
         assert_eq!(item["type"], kind);
     }
 }
+
+fn completion_request(mut body: Value) -> Request<Body> {
+    body["model"] = json!("test-model");
+    Request::post("/v1/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn recorded_completion(body: Value) -> Value {
+    let (status, response) = json_response(recording_router(1), completion_request(body)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    serde_json::from_str(response["choices"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn completions_forward_raw_text_and_token_prompts_without_messages() {
+    let text = recorded_completion(json!({"prompt": "Once upon"})).await;
+    assert_eq!(text["prompt"], "Once upon");
+    assert_eq!(text["messages"], json!([]));
+    assert_eq!(text["max_output_tokens"], Value::Null);
+    assert!(text["id"].as_str().unwrap().starts_with("cmpl_"));
+
+    let ids = recorded_completion(json!({"prompt": [5, 6, 7], "max_tokens": 4})).await;
+    assert_eq!(ids["prompt"], json!([5, 6, 7]));
+    assert_eq!(ids["max_output_tokens"], 4);
+
+    let single = recorded_completion(json!({"prompt": ["only one"]})).await;
+    assert_eq!(single["prompt"], "only one");
+    let single_ids = recorded_completion(json!({"prompt": [[1, 2]]})).await;
+    assert_eq!(single_ids["prompt"], json!([1, 2]));
+}
+
+#[tokio::test]
+async fn completions_response_uses_the_text_completion_shape() {
+    let (status, body) = json_response(
+        test_router(),
+        completion_request(json!({"prompt": "hi", "max_tokens": 8})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["object"], "text_completion");
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(body["choices"][0]["index"], 0);
+    assert_eq!(body["choices"][0]["text"], "hello");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert!(body["choices"][0]["logprobs"].is_null());
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert_eq!(body["usage"]["completion_tokens"], 2);
+    assert_eq!(body["usage"]["total_tokens"], 5);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+}
+
+#[tokio::test]
+async fn completions_stream_text_finish_reason_and_usage() {
+    let events = stream_events(
+        test_router(),
+        completion_request(json!({
+            "prompt": "hi", "stream": true, "stream_options": {"include_usage": true},
+        })),
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .all(|event| event["object"] == "text_completion")
+    );
+    let text = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["text"].as_str())
+        .collect::<String>();
+    assert_eq!(text, "hello");
+    let finish = events
+        .iter()
+        .find(|event| event["choices"][0]["finish_reason"] == "stop")
+        .expect("a chunk carries the finish reason");
+    assert_eq!(finish["choices"][0]["text"], "");
+    let usage = events.last().unwrap();
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(usage["usage"]["completion_tokens"], 2);
+
+    let without_usage = stream_events(
+        test_router(),
+        completion_request(json!({"prompt": "hi", "stream": true})),
+    )
+    .await;
+    assert!(
+        without_usage
+            .iter()
+            .all(|event| event.get("usage").is_none())
+    );
+}
+
+#[tokio::test]
+async fn completions_reject_unsupported_or_malformed_requests() {
+    for (body, status) in [
+        (json!({"prompt": ""}), StatusCode::BAD_REQUEST),
+        (json!({"prompt": []}), StatusCode::BAD_REQUEST),
+        (json!({"prompt": ["a", "b"]}), StatusCode::BAD_REQUEST),
+        (json!({"prompt": [[1], [2]]}), StatusCode::BAD_REQUEST),
+        (json!({"prompt": "hi", "n": 2}), StatusCode::BAD_REQUEST),
+        (
+            json!({"prompt": "hi", "best_of": 2}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "echo": true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "logprobs": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "logprobs": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "prompt_logprobs": 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"prompt": "hi", "max_tokens": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"prompt": "hi", "stop": ""}), StatusCode::BAD_REQUEST),
+        (
+            json!({"prompt": "hi", "temperature": -1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"prompt": [-1]}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"prompt": [1, "a"]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let response = test_router()
+            .oneshot(completion_request(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{body}");
+    }
+    let wrong_model = Request::post("/v1/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "other", "prompt": "hi"}).to_string(),
+        ))
+        .unwrap();
+    let (code, _) = json_response(test_router(), wrong_model).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn completions_accept_null_optional_fields_sent_by_benchmark_clients() {
+    let request = recorded_completion(json!({
+        "prompt": "hi", "max_tokens": 3, "temperature": 0.0, "top_p": 1.0,
+        "logprobs": null, "prompt_logprobs": null, "ignore_eos": true, "stop": null,
+        "n": 1, "best_of": 1, "echo": false,
+    }))
+    .await;
+    assert_eq!(request["temperature"], 0.0);
+    assert_eq!(request["ignore_eos"], true);
+    assert_eq!(request["logprobs"], false);
+}
+
+#[tokio::test]
+async fn ignore_eos_is_a_typed_completions_flag_that_chat_rejects() {
+    let default = recorded_completion(json!({"prompt": "hi"})).await;
+    assert_eq!(default["ignore_eos"], false);
+    for (value, expected) in [
+        (json!(true), true),
+        (json!(false), false),
+        (json!(null), false),
+    ] {
+        let body = json!({"prompt": "hi", "ignore_eos": value});
+        let request = recorded_completion(body).await;
+        assert_eq!(request["ignore_eos"], expected);
+        assert!(
+            !request["extra"]
+                .as_object()
+                .unwrap()
+                .contains_key("ignore_eos")
+        );
+    }
+
+    let chat = |value: Value| {
+        let body = json!({
+            "model": "test-model", "ignore_eos": value,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, body) = json_response(test_router(), chat(json!(true))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/completions")
+    );
+    for value in [json!(false), json!(null)] {
+        let (status, _) = json_response(test_router(), chat(value)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let messages = |value: Value| {
+        let body = json!({
+            "model": "test-model", "ignore_eos": value, "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        Request::post("/v1/messages")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, body) = json_response(test_router(), messages(json!(true))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/completions")
+    );
+    for value in [json!(false), json!(null)] {
+        let (status, _) = json_response(test_router(), messages(value)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn completions_follow_the_openai_route_flag() {
+    let (jobs, _receiver) = mpsc::channel::<GenerationJob>(1);
+    let app = router(
+        "test-model",
+        jobs,
+        None,
+        RouteConfig {
+            enable_openai: false,
+            ..RouteConfig::default()
+        },
+        None,
+    );
+    let response = app
+        .oneshot(completion_request(json!({"prompt": "hi"})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_first_event_sends_sse_comments_only_on_messages() {
+    for (path, comment) in [
+        ("/v1/completions", false),
+        ("/v1/chat/completions", false),
+        ("/v1/responses", false),
+        ("/v1/messages", true),
+    ] {
+        let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(1);
+        tokio::spawn(async move {
+            let job = receiver.recv().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+            job.events
+                .try_send(GenerationEvent::Started { input_tokens: 1 })
+                .unwrap();
+            job.events
+                .try_send(GenerationEvent::TextDelta {
+                    delta: "hi".to_owned(),
+                    logprobs: vec![],
+                })
+                .unwrap();
+            job.events
+                .try_send(GenerationEvent::Finished {
+                    reason: FinishReason::Stop,
+                    input_tokens: 1,
+                    cached_tokens: 0,
+                    output_tokens: 1,
+                    elapsed_ms: 16_000.0,
+                    generation_elapsed_ms: 1.0,
+                    time_to_first_token_ms: 16_000.0,
+                })
+                .unwrap();
+        });
+        let app = router("test-model", jobs, None, RouteConfig::default(), None);
+        let request = if path == "/v1/completions" {
+            completion_request(json!({"prompt": "hi", "stream": true}))
+        } else {
+            generation_request(path, true)
+        };
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(
+            text.lines().any(|line| line.starts_with(':')),
+            comment,
+            "{path}: {text:?}"
+        );
+        assert!(text.contains("hi"), "{path}: {text}");
+    }
+}
+
+fn silent_first_token_router(include_text: bool) -> axum::Router {
+    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(4);
+    tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            let _ = job
+                .events
+                .try_send(GenerationEvent::Started { input_tokens: 2 });
+            let _ = job.events.try_send(GenerationEvent::SilentFirstToken);
+            let _ = job
+                .events
+                .try_send(GenerationEvent::ReasoningDelta("plan".to_owned()));
+            if include_text {
+                let _ = job.events.try_send(GenerationEvent::TextDelta {
+                    delta: "ok".to_owned(),
+                    logprobs: vec![],
+                });
+            } else {
+                let _ = job.events.try_send(GenerationEvent::ToolCallStart {
+                    index: 0,
+                    id: "call_0".to_owned(),
+                    name: "lookup".to_owned(),
+                });
+                let _ = job
+                    .events
+                    .try_send(GenerationEvent::ToolCallArgumentsDelta {
+                        index: 0,
+                        delta: "{}".to_owned(),
+                    });
+            }
+            let _ = job.events.try_send(GenerationEvent::Finished {
+                reason: FinishReason::Stop,
+                input_tokens: 2,
+                cached_tokens: 0,
+                output_tokens: 3,
+                elapsed_ms: 10.0,
+                generation_elapsed_ms: 5.0,
+                time_to_first_token_ms: 5.0,
+            });
+        }
+    });
+    router("test-model", jobs, None, RouteConfig::default(), None)
+}
+
+#[tokio::test]
+async fn silent_first_token_emits_empty_chunk_only_on_openai_chat_and_completions_streams() {
+    let completion_events = stream_events(
+        silent_first_token_router(true),
+        completion_request(json!({"prompt": "hi", "stream": true})),
+    )
+    .await;
+    let texts: Vec<&str> = completion_events
+        .iter()
+        .filter_map(|event| event["choices"][0]["text"].as_str())
+        .collect();
+    assert_eq!(texts, ["", "ok", ""]);
+    assert!(completion_events[0]["choices"][0]["finish_reason"].is_null());
+
+    let chat_events = stream_events(
+        silent_first_token_router(true),
+        generation_request("/v1/chat/completions", true),
+    )
+    .await;
+    let deltas: Vec<&Value> = chat_events
+        .iter()
+        .map(|event| &event["choices"][0]["delta"])
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![
+            &json!({"role": "assistant", "content": ""}),
+            &json!({"content": ""}),
+            &json!({"reasoning_content": "plan"}),
+            &json!({"content": "ok"}),
+            &json!({}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn silent_first_token_adds_no_empty_item_or_block_on_responses_and_messages() {
+    for include_text in [false, true] {
+        let expected_response_types: Vec<&str> = if include_text {
+            vec!["reasoning", "message"]
+        } else {
+            vec!["reasoning", "function_call"]
+        };
+        let (status, body) = json_response(
+            silent_first_token_router(include_text),
+            generation_request("/v1/responses", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let types: Vec<&str> = body["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, expected_response_types);
+
+        let response_events = stream_events(
+            silent_first_token_router(include_text),
+            generation_request("/v1/responses", true),
+        )
+        .await;
+        let added: Vec<(u64, &str)> = response_events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .map(|event| {
+                (
+                    event["output_index"].as_u64().unwrap(),
+                    event["item"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let expected_added: Vec<(u64, &str)> = expected_response_types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| (index as u64, *kind))
+            .collect();
+        assert_eq!(added, expected_added);
+
+        let expected_message_types: Vec<&str> = if include_text {
+            vec!["thinking", "text"]
+        } else {
+            vec!["thinking", "tool_use"]
+        };
+        let (status, body) = json_response(
+            silent_first_token_router(include_text),
+            generation_request("/v1/messages", false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let block_types: Vec<&str> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(block_types, expected_message_types);
+
+        let message_events = stream_events(
+            silent_first_token_router(include_text),
+            generation_request("/v1/messages", true),
+        )
+        .await;
+        let starts: Vec<(u64, &str)> = message_events
+            .iter()
+            .filter(|event| event["type"] == "content_block_start")
+            .map(|event| {
+                (
+                    event["index"].as_u64().unwrap(),
+                    event["content_block"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let expected_starts: Vec<(u64, &str)> = expected_message_types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| (index as u64, *kind))
+            .collect();
+        assert_eq!(starts, expected_starts);
+    }
+}
