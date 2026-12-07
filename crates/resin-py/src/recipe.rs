@@ -694,7 +694,7 @@ pub(crate) fn get_native_recipe(
     stop_token_ids: Option<Vec<u32>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<NativeRecipe> {
-    use resin_recipe::{deepseek, gemma, glm, gpt_oss, inkling2, lfm2, qwen};
+    use resin_recipe::{deepseek, gemma, glm, gpt_oss, inkling2, lfm2, qwen, qwen3};
     type Constructor = fn(&Bound<'_, PyAny>, Value, Option<Vec<u32>>) -> PyResult<NativeRecipe>;
     let constructors: &[(&str, Constructor)] = &[
         ("gpt_oss", native_recipe::<gpt_oss::GptOssRecipe>),
@@ -703,6 +703,7 @@ pub(crate) fn get_native_recipe(
         ("gemma4", native_recipe::<gemma::Gemma4Recipe>),
         ("inkling2", native_recipe::<inkling2::Inkling2Recipe>),
         ("lfm2", native_recipe::<lfm2::Lfm2Recipe>),
+        ("qwen3", native_recipe::<qwen3::Qwen3Recipe>),
         ("qwen3_5", native_recipe::<qwen::Qwen35Recipe>),
         ("qwen3_8", native_recipe::<qwen::Qwen38Recipe>),
         ("ornith", native_recipe::<qwen::OrnithRecipe>),

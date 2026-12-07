@@ -87,11 +87,12 @@ known-first-party = [
   "resin_models_cuda",
   "resin_models_mlx",
   "resin_models_torch",
+  "resin_models_tpu",
 ]
 
 [tool.pytest.ini_options]
-pythonpath = [".", "tests", "tests/runtime", "models/cuda", "models/mlx", "models/torch"]
-testpaths = ["tests", "models/cuda/tests", "models/mlx/tests", "models/torch/tests"]
+pythonpath = [".", "tests", "tests/runtime", "models/cuda", "models/mlx", "models/torch", "models/tpu"]
+testpaths = ["tests", "models/cuda/tests", "models/mlx/tests", "models/torch/tests", "models/tpu/tests"]
 
 [tool.uv]
 default-groups = ["dev"]
@@ -161,6 +162,8 @@ resin-models-torch = { workspace = true }
 
 [tool.uv.workspace]
 members = ["models/*"]
+# JAX needs Python 3.12; the TPU plug-in installs from its own environment.
+exclude = ["models/tpu"]
 
 [tool.ty.rules]
 # Development doesn't have all GPU-only packages available.
