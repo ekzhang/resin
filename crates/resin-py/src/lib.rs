@@ -698,6 +698,130 @@ crate::arrays::array_methods! {
 
 #[pyclass(frozen, module = "resin._resin", skip_from_py_object)]
 #[derive(Clone, Debug)]
+struct KvCacheEvent {
+    inner: core::KvCacheEvent,
+}
+
+#[pymethods]
+impl KvCacheEvent {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { .. } => "block_stored",
+            core::KvCacheEvent::BlockRemoved { .. } => "block_removed",
+            core::KvCacheEvent::AllBlocksCleared => "all_blocks_cleared",
+        }
+    }
+
+    #[getter]
+    fn block_hash<'py>(&self, py: Python<'py>) -> Option<Bound<'py, pyo3::types::PyBytes>> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { block_hash, .. }
+            | core::KvCacheEvent::BlockRemoved { block_hash, .. } => {
+                Some(pyo3::types::PyBytes::new(py, block_hash))
+            }
+            core::KvCacheEvent::AllBlocksCleared => None,
+        }
+    }
+
+    #[getter]
+    fn parent_block_hash<'py>(&self, py: Python<'py>) -> Option<Bound<'py, pyo3::types::PyBytes>> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored {
+                parent_block_hash, ..
+            } => parent_block_hash.map(|hash| pyo3::types::PyBytes::new(py, &hash)),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn prefix_block_hashes<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored {
+                prefix_block_hashes,
+                ..
+            } => {
+                let items = prefix_block_hashes
+                    .iter()
+                    .map(|hash| pyo3::types::PyBytes::new(py, hash));
+                Ok(Some(PyTuple::new(py, items)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn token_ids(&self) -> Option<Vec<u32>> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { token_ids, .. } => Some(token_ids.clone()),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn block_size(&self) -> Option<u32> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { block_size, .. } => Some(*block_size),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn request_id(&self) -> Option<u64> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { request_id, .. } => Some(*request_id),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn includes_state(&self) -> Option<bool> {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored { includes_state, .. }
+            | core::KvCacheEvent::BlockRemoved { includes_state, .. } => Some(*includes_state),
+            core::KvCacheEvent::AllBlocksCleared => None,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.inner {
+            core::KvCacheEvent::BlockStored {
+                block_hash,
+                token_ids,
+                block_size,
+                request_id,
+                includes_state,
+                ..
+            } => format!(
+                "KvCacheEvent(kind='block_stored', block_hash={:02x}{:02x}{:02x}{:02x}.., tokens={}, block_size={}, request_id={}, includes_state={})",
+                block_hash[0],
+                block_hash[1],
+                block_hash[2],
+                block_hash[3],
+                token_ids.len(),
+                block_size,
+                request_id,
+                includes_state,
+            ),
+            core::KvCacheEvent::BlockRemoved {
+                block_hash,
+                includes_state,
+            } => format!(
+                "KvCacheEvent(kind='block_removed', block_hash={:02x}{:02x}{:02x}{:02x}.., includes_state={})",
+                block_hash[0], block_hash[1], block_hash[2], block_hash[3], includes_state,
+            ),
+            core::KvCacheEvent::AllBlocksCleared => {
+                "KvCacheEvent(kind='all_blocks_cleared')".to_owned()
+            }
+        }
+    }
+}
+
+#[pyclass(frozen, module = "resin._resin", skip_from_py_object)]
+#[derive(Clone, Debug)]
 struct TokenEvent {
     #[pyo3(get)]
     request_id: u64,
@@ -1178,7 +1302,7 @@ impl Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    #[pyo3(signature = (runner: "Runner", *, max_running_requests = 32, context_length = 32768, max_top_logprobs = DEFAULT_MAX_TOP_LOGPROBS, scheduler_config = None, prefix_cache = false, state_tracking_interval = 256, prefix_cache_checkpoint_interval = 0, prefix_cache_storage: "CacheStorage | None" = None, prefix_cache_max_inflight = None, prefix_cache_storage_policy: r#"Literal["write_through", "write_through_selective"]"# = "write_through_selective", enable_overlap = true, enable_metrics = true))]
+    #[pyo3(signature = (runner: "Runner", *, max_running_requests = 32, context_length = 32768, max_top_logprobs = DEFAULT_MAX_TOP_LOGPROBS, scheduler_config = None, prefix_cache = false, state_tracking_interval = 256, prefix_cache_checkpoint_interval = 0, prefix_cache_storage: "CacheStorage | None" = None, prefix_cache_max_inflight = None, prefix_cache_storage_policy: r#"Literal["write_through", "write_through_selective"]"# = "write_through_selective", enable_overlap = true, enable_metrics = true, enable_kv_events = false))]
     #[allow(
         clippy::too_many_arguments,
         reason = "Python constructor exposes keyword configuration"
@@ -1198,6 +1322,7 @@ impl Engine {
         prefix_cache_storage_policy: &str,
         enable_overlap: bool,
         enable_metrics: bool,
+        enable_kv_events: bool,
     ) -> PyResult<Self> {
         let prefix_cache_max_inflight = NonZeroUsize::new(
             prefix_cache_max_inflight.unwrap_or_else(|| max_running_requests.max(2)),
@@ -1243,6 +1368,9 @@ impl Engine {
         .map_err(core_error)?;
         core.set_prefix_cache_policy(state_tracking_interval, prefix_cache_checkpoint_interval)
             .map_err(core_error)?;
+        if enable_kv_events {
+            core.enable_kv_events().map_err(core_error)?;
+        }
         core.set_max_top_logprobs(max_top_logprobs);
         if enable_metrics {
             core.enable_metrics().map_err(core_error)?;
@@ -1614,6 +1742,20 @@ impl Engine {
         self.core.clear_prefix_cache().map_err(core_error)
     }
 
+    #[getter]
+    fn kv_events_enabled(&self) -> bool {
+        self.core.kv_events_enabled()
+    }
+
+    /// Drain recorded KV prefix-cache events since the previous call.
+    fn drain_kv_events(&mut self, py: Python<'_>) -> PyResult<Vec<Py<KvCacheEvent>>> {
+        self.core
+            .drain_kv_events()
+            .into_iter()
+            .map(|inner| Py::new(py, KvCacheEvent { inner }))
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Engine(ready_requests={}, max_running_requests={}, context_length={}, closed={}, poisoned={}, cache_blocks={})",
@@ -1719,8 +1861,9 @@ mod _resin {
     #[pymodule_export]
     use super::{
         BatchPhase, BatchPlan, CacheGroupFamily, CacheGroupLayout, CacheGroupPlan, CacheLayout,
-        CacheRetention, CacheStatePlan, Engine, ForwardOutput, Parallelism, RequestLease,
-        ResourceBinding, RunnerConfig, SamplingParams, SchedulerConfig, TokenEvent, TokenLogprobs,
+        CacheRetention, CacheStatePlan, Engine, ForwardOutput, KvCacheEvent, Parallelism,
+        RequestLease, ResourceBinding, RunnerConfig, SamplingParams, SchedulerConfig, TokenEvent,
+        TokenLogprobs,
     };
 
     #[pymodule_export]
