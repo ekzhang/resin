@@ -7,9 +7,9 @@ use crate::logprobs::DEFAULT_MAX_TOP_LOGPROBS;
 pub use crate::logprobs::{LogprobView, TokenLogprobs};
 use crate::metrics::{EngineMetricsSnapshot, EngineMetricsState, RequestMetricsState};
 pub use crate::output::{OwnedTokenRows, TokenRows};
+pub use crate::resources::KvCacheEvent;
 use crate::resources::kv::{KvGroupPlan, KvLayout};
 use crate::resources::paged::{CachePoolError, RequestPages, WriterAccessLease};
-pub use crate::resources::paged_kv::KvCacheEvent;
 use crate::resources::paged_kv::{
     CacheMetrics, PagedKvError, PagedKvResources, PrefixIdentity, PrefixKey, PrefixStorage,
     PrefixStoragePolicy, RequestResourceRef,

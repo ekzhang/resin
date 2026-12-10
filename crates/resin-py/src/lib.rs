@@ -22,6 +22,7 @@ mod http_logprobs;
 mod http_output;
 mod http_session;
 mod http_stop;
+mod kv_events;
 mod media_payload;
 mod media_preprocess;
 mod metrics;
@@ -36,6 +37,7 @@ mod runner;
 use cache::{
     CacheGroupFamily, CacheGroupLayout, CacheGroupPlan, CacheLayout, CacheRetention, CacheStatePlan,
 };
+use kv_events::KvCacheEvent;
 use output::{BorrowedOutput, BorrowedScores, ForwardOutput};
 use parallelism::Parallelism;
 use resin_core::engine::{self as core, CompletionReason};
@@ -692,130 +694,6 @@ crate::arrays::array_methods! {
                 self.token_ids.len(),
                 self.cache_groups.len()
             )
-        }
-    }
-}
-
-#[pyclass(frozen, module = "resin._resin", skip_from_py_object)]
-#[derive(Clone, Debug)]
-struct KvCacheEvent {
-    inner: core::KvCacheEvent,
-}
-
-#[pymethods]
-impl KvCacheEvent {
-    #[getter]
-    fn kind(&self) -> &'static str {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { .. } => "block_stored",
-            core::KvCacheEvent::BlockRemoved { .. } => "block_removed",
-            core::KvCacheEvent::AllBlocksCleared => "all_blocks_cleared",
-        }
-    }
-
-    #[getter]
-    fn block_hash<'py>(&self, py: Python<'py>) -> Option<Bound<'py, pyo3::types::PyBytes>> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { block_hash, .. }
-            | core::KvCacheEvent::BlockRemoved { block_hash, .. } => {
-                Some(pyo3::types::PyBytes::new(py, block_hash))
-            }
-            core::KvCacheEvent::AllBlocksCleared => None,
-        }
-    }
-
-    #[getter]
-    fn parent_block_hash<'py>(&self, py: Python<'py>) -> Option<Bound<'py, pyo3::types::PyBytes>> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored {
-                parent_block_hash, ..
-            } => parent_block_hash.map(|hash| pyo3::types::PyBytes::new(py, &hash)),
-            _ => None,
-        }
-    }
-
-    #[getter]
-    fn prefix_block_hashes<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored {
-                prefix_block_hashes,
-                ..
-            } => {
-                let items = prefix_block_hashes
-                    .iter()
-                    .map(|hash| pyo3::types::PyBytes::new(py, hash));
-                Ok(Some(PyTuple::new(py, items)?))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    #[getter]
-    fn token_ids(&self) -> Option<Vec<u32>> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { token_ids, .. } => Some(token_ids.clone()),
-            _ => None,
-        }
-    }
-
-    #[getter]
-    fn block_size(&self) -> Option<u32> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { block_size, .. } => Some(*block_size),
-            _ => None,
-        }
-    }
-
-    #[getter]
-    fn request_id(&self) -> Option<u64> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { request_id, .. } => Some(*request_id),
-            _ => None,
-        }
-    }
-
-    #[getter]
-    fn includes_state(&self) -> Option<bool> {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored { includes_state, .. }
-            | core::KvCacheEvent::BlockRemoved { includes_state, .. } => Some(*includes_state),
-            core::KvCacheEvent::AllBlocksCleared => None,
-        }
-    }
-
-    fn __repr__(&self) -> String {
-        match &self.inner {
-            core::KvCacheEvent::BlockStored {
-                block_hash,
-                token_ids,
-                block_size,
-                request_id,
-                includes_state,
-                ..
-            } => format!(
-                "KvCacheEvent(kind='block_stored', block_hash={:02x}{:02x}{:02x}{:02x}.., tokens={}, block_size={}, request_id={}, includes_state={})",
-                block_hash[0],
-                block_hash[1],
-                block_hash[2],
-                block_hash[3],
-                token_ids.len(),
-                block_size,
-                request_id,
-                includes_state,
-            ),
-            core::KvCacheEvent::BlockRemoved {
-                block_hash,
-                includes_state,
-            } => format!(
-                "KvCacheEvent(kind='block_removed', block_hash={:02x}{:02x}{:02x}{:02x}.., includes_state={})",
-                block_hash[0], block_hash[1], block_hash[2], block_hash[3], includes_state,
-            ),
-            core::KvCacheEvent::AllBlocksCleared => {
-                "KvCacheEvent(kind='all_blocks_cleared')".to_owned()
-            }
         }
     }
 }
