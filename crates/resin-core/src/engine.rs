@@ -128,6 +128,8 @@ const INITIAL_NEW_TOKEN_RATIO: f64 = 0.7;
 const MIN_NEW_TOKEN_RATIO_FACTOR: f64 = 0.14;
 const NEW_TOKEN_RATIO_DECAY_STEPS: f64 = 600.0;
 const RETRACTION_DECODE_HEADROOM: usize = 20;
+const NON_CONTINUATION_PREFILL_ERROR: &str =
+    "prefill_chunk_size creates continuation rows but runner_config.continuation_prefill is false";
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
@@ -1402,7 +1404,11 @@ impl<P: Clone> EngineCore<P> {
                 if phase.is_some_and(|phase| selected_requests[0].phase() != phase) {
                     return Ok(None);
                 }
-                let scheduled_rows = schedule_requests(&selected_requests, self.planning_config())?;
+                let scheduled_rows = schedule_requests(
+                    &selected_requests,
+                    self.planning_config(),
+                    self.runner_config.continuation_prefill,
+                )?;
                 if scheduled_rows.is_empty() {
                     return Err(Error::internal(
                         "scheduler produced no token-bearing rows for a nonempty cohort",
@@ -1419,9 +1425,7 @@ impl<P: Clone> EngineCore<P> {
                     })
                     && !self.runner_config.continuation_prefill
                 {
-                    return Err(Error::invalid(
-                        "prefill_chunk_size creates continuation rows but runner_config.continuation_prefill is false",
-                    ));
+                    return Err(Error::invalid(NON_CONTINUATION_PREFILL_ERROR));
                 }
                 selection.truncate(scheduled_rows.len());
                 let maximum = u64::from(self.runner_config.max_accepted_per_step);
@@ -2602,21 +2606,35 @@ fn build_plan<P: Clone>(
 fn schedule_requests<P>(
     requests: &[&Request<P>],
     config: PlanningConfig,
+    continuation_prefill: bool,
 ) -> Result<Vec<SequenceStep>> {
     let progress = requests
         .iter()
         .map(|request| {
+            let phase = request.phase();
+            let prefill_length = request.prefill_length()?;
+            let logical_context = request.logical_context()?;
+            let atomic_prefill_spans = if !continuation_prefill && phase == Phase::Prefill {
+                vec![(logical_context, prefill_length)]
+            } else {
+                request.atomic_prefill_spans.clone()
+            };
             Ok(RequestProgress {
-                phase: request.phase(),
-                prefill_length: request.prefill_length()?,
-                logical_context: request.logical_context()?,
+                phase,
+                prefill_length,
+                logical_context,
                 sample_at_prefill_end: request.sample_at_prefill_end(),
-                atomic_prefill_spans: request.atomic_prefill_spans.clone(),
+                atomic_prefill_spans,
                 shared_prefix: request.shared_prefix,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(schedule_ready_prefix(&progress, config)?)
+    schedule_ready_prefix(&progress, config).map_err(|error| match error {
+        PlanningError::AtomicPrefillSpanExceedsBudget if !continuation_prefill => {
+            Error::invalid(NON_CONTINUATION_PREFILL_ERROR)
+        }
+        other => other.into(),
+    })
 }
 
 #[cfg(test)]
@@ -2700,7 +2718,7 @@ mod tests {
         let decode = request(2, &[20, 21], &[99], None);
         let scheduled = [&prefill, &decode];
         let error =
-            schedule_requests(&scheduled, planning(SchedulerConfig::default())).unwrap_err();
+            schedule_requests(&scheduled, planning(SchedulerConfig::default()), true).unwrap_err();
 
         assert!(
             error
@@ -2716,7 +2734,7 @@ mod tests {
         let mut config = planning(SchedulerConfig::default());
         config.prefill_chunk_size = NonZeroU32::new(2).unwrap();
         for (start, expected_tokens) in [(0, vec![10, 11]), (2, vec![12, 20]), (4, vec![21, 22])] {
-            let rows = schedule_requests(&[&replay], config).unwrap();
+            let rows = schedule_requests(&[&replay], config, true).unwrap();
             let plan = build_plan(1, std::slice::from_ref(&replay), &rows, None).unwrap();
             assert_eq!(plan.context_lengths, vec![start]);
             assert_eq!(plan.prefill_lengths, vec![6]);
@@ -2764,7 +2782,8 @@ mod tests {
         let mut managed = request(41, &[1, 2, 3, 4, 5, 6], &[], Some(pages));
         managed.resident_tokens = 4;
         let scheduled = [&managed];
-        let rows = schedule_requests(&scheduled, planning(SchedulerConfig::default())).unwrap();
+        let rows =
+            schedule_requests(&scheduled, planning(SchedulerConfig::default()), true).unwrap();
         let resource_refs = [RequestResourceRef {
             request_id: core_request_id(41),
             state: managed.cache.as_ref().unwrap(),
@@ -2829,7 +2848,8 @@ mod tests {
         );
         managed.resident_tokens = 8;
         let scheduled = [&managed];
-        let rows = schedule_requests(&scheduled, planning(SchedulerConfig::default())).unwrap();
+        let rows =
+            schedule_requests(&scheduled, planning(SchedulerConfig::default()), true).unwrap();
         assert_eq!(rows[0].token_start(), 8);
         assert_eq!(rows[0].token_count().get(), 4);
 
@@ -2873,7 +2893,8 @@ mod tests {
         first.resident_tokens = 3;
         let second = request(2, &[7, 8, 9, 10, 11, 12], &[], None);
         let scheduled = [&first, &second];
-        let rows = schedule_requests(&scheduled, planning(SchedulerConfig::default())).unwrap();
+        let rows =
+            schedule_requests(&scheduled, planning(SchedulerConfig::default()), true).unwrap();
         assert_eq!(rows[0].token_count().get(), 3);
         assert_eq!(rows[1].token_count().get(), 6);
     }
@@ -2888,11 +2909,32 @@ mod tests {
             prefill_chunk_size: NonZeroU32::new(2).expect("nonzero test chunk"),
             ..SchedulerConfig::default()
         };
-        let rows = schedule_requests(&scheduled, planning(config)).unwrap();
+        let rows = schedule_requests(&scheduled, planning(config), true).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].token_count().get(), 2);
         assert_eq!(rows[1].token_count().get(), 1);
         assert!(!rows[0].sample);
         assert!(!rows[1].sample);
+    }
+
+    #[test]
+    fn non_continuation_schedule_stops_before_splitting_and_rejects_oversized() {
+        let first = request(1, &[1, 2, 3, 4], &[], None);
+        let second = request(2, &[5, 6, 7, 8], &[], None);
+        let config = SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(6),
+            prefill_chunk_size: NonZeroU32::new(6).unwrap(),
+            ..SchedulerConfig::default()
+        };
+        let rows = schedule_requests(&[&first, &second], planning(config), false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].token_start(), 0);
+        assert_eq!(rows[0].token_count().get(), 4);
+        assert!(rows[0].sample);
+
+        let oversized = request(3, &[1, 2, 3, 4, 5, 6, 7], &[], None);
+        let error = schedule_requests(&[&oversized], planning(config), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert_eq!(error.message, NON_CONTINUATION_PREFILL_ERROR);
     }
 }
