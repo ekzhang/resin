@@ -56,6 +56,7 @@ Start with the two-page [architecture overview](docs/architecture.md).
   - [Engine metrics and Prometheus export](docs/metrics.md)
 - [Parallelisms: TP, EP, CP, and DP Attention](docs/distributed.md)
 - [Prefill and decode CUDA graphs](docs/cuda-graphs.md)
+- [TPU backend (JAX / Pallas)](docs/tpu.md)
 - [Native renderer and incremental parser](crates/resin-recipe/README.md)
   - [Recipe differential fuzzing](tests/recipe_fuzz/README.md)
 - [NUMA pinning on worker startup](docs/numa.md)
@@ -264,6 +265,14 @@ For Inkling 2 Mini:
 CHECKPOINT="$(uv run hf download thinkingmachines/Inkling-2-Mini --quiet)"
 uv run scripts/mlx_serve.py --model inkling2-mini-mlx --checkpoint "$CHECKPOINT"
 ```
+
+## TPU runner (JAX)
+
+`resin.backend.tpu` and `resin_models_tpu` serve `Qwen/Qwen3-32B` (FP8 W8A8,
+FP8 KV) on one Ironwood TPU chip (`tp=2`) through the same Rust Engine, using
+precompiled shape buckets and Pallas Mosaic kernels. See the
+[TPU backend guide](docs/tpu.md) for layout, kernels, serving, and benchmark
+commands.
 
 ## Checks
 

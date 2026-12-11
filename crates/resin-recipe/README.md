@@ -2,8 +2,13 @@
 
 Stock model conversation formats, independent of Python, HTTP and GPU execution.
 Concrete recipes implement the `Recipe` trait for GPT-OSS, DeepSeek V4.1,
-Inkling2, Qwen3.5/3.8, Gemma4, GLM-5.3-Flash or LFM2.5. Each family owns its
+Inkling2, Qwen3, Qwen3.5/3.8, Gemma4, GLM-5.3-Flash or LFM2.5. Each family owns its
 configuration, renderer, parser, message policy and stop markers.
+
+`qwen3` renders the dense Qwen3 checkpoint's own template: JSON `<tool_call>`
+bodies, text content only, and a generation prompt that leaves `<think>` to the
+model unless thinking is off. It shares the Qwen parser with `qwen3_5`, which uses
+XML tool calls; do not use one for the other's checkpoints.
 
 `Recipe::from_config` resolves model defaults through a lazy provider for processor
 metadata and dates. `render` validates request controls against those defaults;
