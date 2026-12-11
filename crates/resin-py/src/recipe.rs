@@ -15,9 +15,10 @@ use pyo3::{
     types::{PyBool, PyDict, PyTuple},
 };
 use pythonize::{depythonize, pythonize};
+use resin_http::RawPrompt;
 use resin_recipe::{
-    AttributedEvent, AttributedText, Decoder, Encoder, Error, FinishReason, ResponseParser,
-    Tokenizer, TokenizerDecoder, TokenizerEncoder, ToolScope,
+    AttributedEvent, AttributedText, Decoder, Encoder, Error, FinishReason, PlainParser,
+    ResponseParser, Tokenizer, TokenizerDecoder, TokenizerEncoder, ToolScope,
 };
 use serde_json::{Value, json};
 
@@ -179,6 +180,19 @@ impl RecipeTokenizer {
             TokenizerSource::Native(tokenizer, _) => Some(tokenizer.clone()),
             TokenizerSource::Python { .. } => None,
         }
+    }
+
+    /// Added special-token IDs from the native snapshot. Empty when the
+    /// tokenizer has no snapshot, because those IDs are not available.
+    fn special_token_ids(&self) -> Vec<u32> {
+        let Some(tokenizer) = self.native() else {
+            return Vec::new();
+        };
+        tokenizer
+            .get_added_tokens_decoder()
+            .into_iter()
+            .filter_map(|(id, token)| token.special.then_some(id))
+            .collect()
     }
 
     fn decoder(&self) -> Result<Box<dyn Decoder>, Error> {
@@ -377,6 +391,8 @@ pub(crate) struct RenderedPrompt {
 struct ParserSeed {
     recipe_id: u64,
     request: Value,
+    /// Raw prompts bypass the recipe's response grammar.
+    plain: bool,
 }
 #[pymethods]
 impl RenderedPrompt {
@@ -513,11 +529,55 @@ impl NativeRecipe {
         let seed = ParserSeed {
             recipe_id: self.id,
             request: json!({"tools":request["tools"],"extra":request["extra"]}),
+            plain: false,
         };
         Ok(RenderedPrompt {
             token_ids,
             media,
             seed: Some(seed),
+        })
+    }
+    /// Tokenize a raw prompt as given: no chat template, no added special tokens.
+    pub(crate) fn render_raw(
+        &self,
+        py: Python<'_>,
+        prompt: &RawPrompt,
+    ) -> PyResult<RenderedPrompt> {
+        let token_ids = match prompt {
+            RawPrompt::Text(text) => py
+                .detach(|| self.encoder.encode_text(text))
+                .map_err(recipe_error)?,
+            RawPrompt::TokenIds(ids) => {
+                let unknown = py.detach(|| -> PyResult<Option<u32>> {
+                    let Some(tokenizer) = self.tokenizer.native() else {
+                        return Err(PyValueError::new_err(
+                            "token-id prompts require a native tokenizer snapshot",
+                        ));
+                    };
+                    Ok(ids
+                        .iter()
+                        .copied()
+                        .find(|&id| tokenizer.id_to_token(id).is_none()))
+                })?;
+                if let Some(id) = unknown {
+                    return Err(PyValueError::new_err(format!(
+                        "prompt token id {id} is outside the tokenizer vocabulary"
+                    )));
+                }
+                ids.clone()
+            }
+        };
+        if token_ids.is_empty() {
+            return Err(PyValueError::new_err("prompt tokenized to no tokens"));
+        }
+        Ok(RenderedPrompt {
+            token_ids,
+            media: None,
+            seed: Some(ParserSeed {
+                recipe_id: self.id,
+                request: Value::Null,
+                plain: true,
+            }),
         })
     }
 }
@@ -582,10 +642,18 @@ impl NativeRecipe {
                 PyValueError::new_err("prompt must have been rendered by this recipe instance")
             })?;
         let parser = py.detach(|| {
+            let decoder = self.tokenizer.decoder().map_err(recipe_error)?;
+            if seed.plain {
+                let stops = self.resolved_stop_token_ids()?.to_vec();
+                let specials = self.tokenizer.special_token_ids();
+                return Ok(
+                    Box::new(PlainParser::new(decoder, stops, specials)) as Box<dyn ResponseParser>
+                );
+            }
             self.recipe
                 .create_parser(
                     self.encoder.as_ref(),
-                    self.tokenizer.decoder().map_err(recipe_error)?,
+                    decoder,
                     &seed.request,
                     &prompt.token_ids,
                 )
