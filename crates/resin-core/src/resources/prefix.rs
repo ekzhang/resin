@@ -146,7 +146,7 @@ impl<'a> PrefixKey<'a> {
         (self.namespace.len(), digest)
     }
 
-    fn block_hashes(&self, alignment: u32) -> Cow<'_, [[u8; 32]]> {
+    pub(crate) fn block_hashes(&self, alignment: u32) -> Cow<'_, [[u8; 32]]> {
         let count = self.len() / alignment as usize;
         if let Some(hashes) = self
             .hashes
@@ -345,11 +345,16 @@ impl<T> PrefixCache<T> {
         }
     }
 
-    pub(crate) fn evict_lru(&mut self) -> Option<T> {
+    pub(crate) fn evict_lru_entry(&mut self) -> Option<(PrefixHash, T)> {
         let (hash, snapshot) = self.entries.pop_lru()?;
         self.release_link(hash);
         self.evictions = self.evictions.saturating_add(1);
-        Some(snapshot.value)
+        Some((hash, snapshot.value))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict_lru(&mut self) -> Option<T> {
+        self.evict_lru_entry().map(|(_, value)| value)
     }
 
     pub(crate) fn len(&self) -> usize {

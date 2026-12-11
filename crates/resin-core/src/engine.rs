@@ -7,6 +7,7 @@ use crate::logprobs::DEFAULT_MAX_TOP_LOGPROBS;
 pub use crate::logprobs::{LogprobView, TokenLogprobs};
 use crate::metrics::{EngineMetricsSnapshot, EngineMetricsState, RequestMetricsState};
 pub use crate::output::{OwnedTokenRows, TokenRows};
+pub use crate::resources::KvCacheEvent;
 use crate::resources::kv::{KvGroupPlan, KvLayout};
 use crate::resources::paged::{CachePoolError, RequestPages, WriterAccessLease};
 use crate::resources::paged_kv::{
@@ -803,6 +804,29 @@ impl<P: Clone> EngineCore<P> {
             resources.clear_prefix_cache()?;
         }
         Ok(())
+    }
+
+    pub fn enable_kv_events(&mut self) -> Result<()> {
+        if self.prefix_alignment().is_none() {
+            return Err(Error::invalid("kv events require prefix caching"));
+        }
+        if let Some(resources) = self.kv_resources.as_mut() {
+            resources.set_kv_events_enabled(true);
+        }
+        Ok(())
+    }
+
+    pub fn kv_events_enabled(&self) -> bool {
+        self.kv_resources
+            .as_ref()
+            .is_some_and(PagedKvResources::kv_events_enabled)
+    }
+
+    pub fn drain_kv_events(&mut self) -> Vec<KvCacheEvent> {
+        self.kv_resources
+            .as_mut()
+            .map(PagedKvResources::drain_kv_events)
+            .unwrap_or_default()
     }
 
     /// Configure checkpoint opportunities and optional periodic retention.

@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use crate::{RequestId, SequenceStep};
 
+pub use super::events::KvCacheEvent;
+use super::events::KvEventLog;
 use super::kv::{
     KvBlockTable, KvGroupLayout, KvGroupPlan, KvLayout, KvPlanError, KvRetention,
     StateCheckpointSlot, StateCopy, StatePlan,
@@ -107,6 +109,7 @@ pub struct PagedKvResources {
     last_snapshot_id: u64,
     checkpoint_interval: u32,
     latest_prefixes: HashMap<u64, (PrefixHash, u32)>,
+    kv_events: KvEventLog,
 }
 
 struct ContextPlan {
@@ -190,7 +193,20 @@ impl PagedKvResources {
             last_snapshot_id: 0,
             checkpoint_interval: 0,
             latest_prefixes: HashMap::new(),
+            kv_events: KvEventLog::default(),
         })
+    }
+
+    pub fn set_kv_events_enabled(&mut self, enabled: bool) {
+        self.kv_events.set_enabled(enabled);
+    }
+
+    pub const fn kv_events_enabled(&self) -> bool {
+        self.kv_events.is_enabled()
+    }
+
+    pub fn drain_kv_events(&mut self) -> Vec<KvCacheEvent> {
+        self.kv_events.drain()
     }
 
     pub(crate) fn set_prefix_cache_policy(
@@ -737,10 +753,15 @@ impl PagedKvResources {
         if retain {
             self.store_prefix(&pages, key, false)?;
         }
+        let includes_state = !self.state_demands.is_empty();
         let cache = self.prefix_cache.as_mut().unwrap();
+        let alignment = cache.alignment();
         let replaced = cache.insert_with_retention(key, pages, retain);
         if let Some(replaced) = replaced {
             self.pool.retire_cached_prefix(replaced)?;
+        } else {
+            self.kv_events
+                .record_stored(hash.1, key, alignment, request, includes_state);
         }
         if let Some((previous, _)) = self
             .latest_prefixes
@@ -750,16 +771,30 @@ impl PagedKvResources {
                 .latest_prefixes
                 .values()
                 .any(|&(head, _)| head == previous)
-            && let Some(previous) = cache.remove_transient(previous)
+            && let Some(previous_pages) = cache.remove_transient(previous)
         {
-            self.pool.retire_cached_prefix(previous)?;
+            self.pool.retire_cached_prefix(previous_pages)?;
+            self.kv_events.record_removed(previous.1, includes_state);
         }
         Ok(())
     }
 
     pub fn evict_one_prefix(&mut self) -> Result<bool, CachePoolError> {
-        let Some(snapshot) = self.prefix_cache.as_mut().and_then(PrefixCache::evict_lru) else {
+        let Some(hash) = self.evict_one_prefix_entry()? else {
             return Ok(false);
+        };
+        self.kv_events
+            .record_removed(hash.1, !self.state_demands.is_empty());
+        Ok(true)
+    }
+
+    fn evict_one_prefix_entry(&mut self) -> Result<Option<PrefixHash>, CachePoolError> {
+        let Some((hash, snapshot)) = self
+            .prefix_cache
+            .as_mut()
+            .and_then(PrefixCache::evict_lru_entry)
+        else {
+            return Ok(None);
         };
         let occupied = self.pool.occupied_block_count();
         let free = self.pool.free_parent_count();
@@ -770,12 +805,18 @@ impl PagedKvResources {
         self.prefix_reclaimed_slabs = self
             .prefix_reclaimed_slabs
             .saturating_add((self.pool.free_parent_count() - free) as u64);
-        Ok(true)
+        Ok(Some(hash))
     }
 
     pub fn clear_prefix_cache(&mut self) -> Result<(), CachePoolError> {
-        while self.evict_one_prefix()? {}
+        let mut evicted_any = false;
+        while self.evict_one_prefix_entry()?.is_some() {
+            evicted_any = true;
+        }
         self.latest_prefixes.clear();
+        if evicted_any {
+            self.kv_events.record_cleared();
+        }
         Ok(())
     }
 

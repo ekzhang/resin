@@ -22,6 +22,7 @@ mod http_logprobs;
 mod http_output;
 mod http_session;
 mod http_stop;
+mod kv_events;
 mod media_payload;
 mod media_preprocess;
 mod metrics;
@@ -36,6 +37,7 @@ mod runner;
 use cache::{
     CacheGroupFamily, CacheGroupLayout, CacheGroupPlan, CacheLayout, CacheRetention, CacheStatePlan,
 };
+use kv_events::KvCacheEvent;
 use output::{BorrowedOutput, BorrowedScores, ForwardOutput};
 use parallelism::Parallelism;
 use resin_core::engine::{self as core, CompletionReason};
@@ -1178,7 +1180,7 @@ impl Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    #[pyo3(signature = (runner: "Runner", *, max_running_requests = 32, context_length = 32768, max_top_logprobs = DEFAULT_MAX_TOP_LOGPROBS, scheduler_config = None, prefix_cache = false, state_tracking_interval = 256, prefix_cache_checkpoint_interval = 0, prefix_cache_storage: "CacheStorage | None" = None, prefix_cache_max_inflight = None, prefix_cache_storage_policy: r#"Literal["write_through", "write_through_selective"]"# = "write_through_selective", enable_overlap = true, enable_metrics = true))]
+    #[pyo3(signature = (runner: "Runner", *, max_running_requests = 32, context_length = 32768, max_top_logprobs = DEFAULT_MAX_TOP_LOGPROBS, scheduler_config = None, prefix_cache = false, state_tracking_interval = 256, prefix_cache_checkpoint_interval = 0, prefix_cache_storage: "CacheStorage | None" = None, prefix_cache_max_inflight = None, prefix_cache_storage_policy: r#"Literal["write_through", "write_through_selective"]"# = "write_through_selective", enable_overlap = true, enable_metrics = true, enable_kv_events = false))]
     #[allow(
         clippy::too_many_arguments,
         reason = "Python constructor exposes keyword configuration"
@@ -1198,6 +1200,7 @@ impl Engine {
         prefix_cache_storage_policy: &str,
         enable_overlap: bool,
         enable_metrics: bool,
+        enable_kv_events: bool,
     ) -> PyResult<Self> {
         let prefix_cache_max_inflight = NonZeroUsize::new(
             prefix_cache_max_inflight.unwrap_or_else(|| max_running_requests.max(2)),
@@ -1243,6 +1246,9 @@ impl Engine {
         .map_err(core_error)?;
         core.set_prefix_cache_policy(state_tracking_interval, prefix_cache_checkpoint_interval)
             .map_err(core_error)?;
+        if enable_kv_events {
+            core.enable_kv_events().map_err(core_error)?;
+        }
         core.set_max_top_logprobs(max_top_logprobs);
         if enable_metrics {
             core.enable_metrics().map_err(core_error)?;
@@ -1614,6 +1620,20 @@ impl Engine {
         self.core.clear_prefix_cache().map_err(core_error)
     }
 
+    #[getter]
+    fn kv_events_enabled(&self) -> bool {
+        self.core.kv_events_enabled()
+    }
+
+    /// Drain recorded KV prefix-cache events since the previous call.
+    fn drain_kv_events(&mut self, py: Python<'_>) -> PyResult<Vec<Py<KvCacheEvent>>> {
+        self.core
+            .drain_kv_events()
+            .into_iter()
+            .map(|inner| Py::new(py, KvCacheEvent { inner }))
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Engine(ready_requests={}, max_running_requests={}, context_length={}, closed={}, poisoned={}, cache_blocks={})",
@@ -1719,8 +1739,9 @@ mod _resin {
     #[pymodule_export]
     use super::{
         BatchPhase, BatchPlan, CacheGroupFamily, CacheGroupLayout, CacheGroupPlan, CacheLayout,
-        CacheRetention, CacheStatePlan, Engine, ForwardOutput, Parallelism, RequestLease,
-        ResourceBinding, RunnerConfig, SamplingParams, SchedulerConfig, TokenEvent, TokenLogprobs,
+        CacheRetention, CacheStatePlan, Engine, ForwardOutput, KvCacheEvent, Parallelism,
+        RequestLease, ResourceBinding, RunnerConfig, SamplingParams, SchedulerConfig, TokenEvent,
+        TokenLogprobs,
     };
 
     #[pymodule_export]
