@@ -104,6 +104,36 @@ impl<T: Schedulable> Scheduler<T> {
         self.selection(selected)
     }
 
+    pub fn selected_items(&self, selection: &Selection) -> Vec<&T> {
+        assert_eq!(
+            selection.epoch, self.epoch,
+            "ready queue changed after its dispatch cohort was selected"
+        );
+        selection
+            .selected
+            .iter()
+            .map(|identity| &self.ready[identity.index])
+            .collect()
+    }
+
+    pub fn try_for_each_selected_waiting_mut<E>(
+        &mut self,
+        selection: &Selection,
+        mut visit: impl FnMut(&mut T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        assert_eq!(
+            selection.epoch, self.epoch,
+            "ready queue changed after its dispatch cohort was selected"
+        );
+        for identity in &selection.selected {
+            let item = &mut self.ready[identity.index];
+            if !item.is_running() {
+                visit(item)?;
+            }
+        }
+        Ok(())
+    }
+
     fn selection(&self, selected: Vec<SelectedIdentity>) -> (Vec<&T>, Selection) {
         let items = selected
             .iter()
@@ -712,5 +742,33 @@ mod tests {
         scheduler.enqueue(item(4, 0, None, Phase::Prefill));
         scheduler.restore_rejected(rejected);
         assert_eq!(ready_ids(&scheduler), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn selected_waiting_visit_skips_running_and_unselected_items() {
+        let mut running = item(1, 0, Some(7), Phase::Prefill);
+        running.running = true;
+        let waiting_a = item(2, 0, Some(7), Phase::Prefill);
+        let waiting_b = item(3, 0, Some(7), Phase::Prefill);
+        let mut scheduler = scheduler(3, vec![running, waiting_a, waiting_b]);
+
+        let (_, mut selection) = scheduler.selected();
+        selection.truncate(2);
+        let mut visited = Vec::new();
+        scheduler
+            .try_for_each_selected_waiting_mut(&selection, |item| -> Result<(), ()> {
+                visited.push(item.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, [2]);
+        assert_eq!(
+            scheduler
+                .selected_items(&selection)
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 }

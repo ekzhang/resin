@@ -185,6 +185,7 @@ pub(crate) struct PrefixCache<T> {
     hits: u64,
     misses: u64,
     evictions: u64,
+    publish_epoch: u64,
 }
 
 impl<T> PrefixCache<T> {
@@ -199,6 +200,7 @@ impl<T> PrefixCache<T> {
             hits: 0,
             misses: 0,
             evictions: 0,
+            publish_epoch: 0,
         }
     }
 
@@ -206,10 +208,31 @@ impl<T> PrefixCache<T> {
         self.alignment
     }
 
+    pub(crate) const fn publish_epoch(&self) -> u64 {
+        self.publish_epoch
+    }
+
     pub(crate) fn find(
         &mut self,
         key: &PrefixKey<'_>,
         max_prefix_tokens: usize,
+    ) -> Option<(u32, &T)> {
+        self.find_with_miss_accounting(key, max_prefix_tokens, true)
+    }
+
+    pub(crate) fn find_reprobe(
+        &mut self,
+        key: &PrefixKey<'_>,
+        max_prefix_tokens: usize,
+    ) -> Option<(u32, &T)> {
+        self.find_with_miss_accounting(key, max_prefix_tokens, false)
+    }
+
+    fn find_with_miss_accounting(
+        &mut self,
+        key: &PrefixKey<'_>,
+        max_prefix_tokens: usize,
+        record_miss: bool,
     ) -> Option<(u32, &T)> {
         let alignment = self.alignment as usize;
         let usable = key.len().saturating_sub(1).min(max_prefix_tokens) / alignment * alignment;
@@ -227,7 +250,9 @@ impl<T> PrefixCache<T> {
                 ));
             }
         }
-        self.misses = self.misses.saturating_add(1);
+        if record_miss {
+            self.misses = self.misses.saturating_add(1);
+        }
         None
     }
 
@@ -250,6 +275,8 @@ impl<T> PrefixCache<T> {
         let replaced = self.entries.put(head, CachedPrefix { value, retained });
         if replaced.is_some() {
             self.release_link(head);
+        } else {
+            self.publish_epoch = self.publish_epoch.wrapping_add(1);
         }
         replaced.map(|entry| entry.value)
     }

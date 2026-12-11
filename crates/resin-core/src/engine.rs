@@ -380,6 +380,7 @@ struct Request<P> {
     prompt: Vec<u32>,
     cache_identity: Option<PrefixIdentity>,
     shared_prefix: u32,
+    prefix_probe_epoch: u64,
     atomic_prefill_spans: Vec<(u32, u32)>,
     resident_tokens: u32,
     generated: Vec<u32>,
@@ -433,6 +434,27 @@ impl<P> Request<P> {
 
     fn sample_at_prefill_end(&self) -> bool {
         self.max_output_tokens > 0 && self.generated.is_empty()
+    }
+
+    fn apply_restored_prefix(&mut self, restored: u32, metrics: Option<&mut EngineMetricsState>) {
+        self.resident_tokens = restored;
+        self.lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cached_tokens = restored;
+        if let (Some(metrics), Some(state)) = (metrics, self.metrics.as_mut()) {
+            metrics.restored(state, restored);
+        }
+    }
+
+    fn needs_prefix_reprobe(&self, publish_epoch: u64) -> bool {
+        !self.is_running()
+            && self.resident_tokens == 0
+            && self.generated.is_empty()
+            && !self.prompt_logprobs
+            && self.prefix_probe_epoch != publish_epoch
+            && self.cache.is_some()
+            && self.cache_identity.is_some()
     }
 
     /// Check the frozen row both before execution and before committing progress.
@@ -662,13 +684,7 @@ impl<P: Clone> EngineCore<P> {
                 let mut request = self.storage_waiting.swap_remove(index);
                 if count != 0 {
                     std::mem::swap(&mut request.cache, &mut pages);
-                    request.resident_tokens = count;
-                    request.lease.lock().unwrap().cached_tokens = count;
-                    if let Some((metrics, state)) =
-                        self.metrics.as_mut().zip(request.metrics.as_mut())
-                    {
-                        metrics.restored(state, count);
-                    }
+                    request.apply_restored_prefix(count, self.metrics.as_mut());
                 }
                 self.scheduler.restore_rejected(vec![request]);
             }
@@ -1047,6 +1063,10 @@ impl<P: Clone> EngineCore<P> {
                 submitted_at.expect("metrics-enabled submission has a timestamp"),
             )
         });
+        let prefix_probe_epoch = self
+            .kv_resources
+            .as_ref()
+            .map_or(0, PagedKvResources::prefix_publish_epoch);
         self.scheduler.enqueue(Request {
             metrics,
             prompt_logprobs,
@@ -1061,6 +1081,7 @@ impl<P: Clone> EngineCore<P> {
             prompt: token_ids,
             cache_identity,
             shared_prefix,
+            prefix_probe_epoch,
             atomic_prefill_spans,
             resident_tokens,
             generated: Vec::new(),
@@ -1399,9 +1420,27 @@ impl<P: Clone> EngineCore<P> {
                 if selected_requests.is_empty() {
                     return Ok(None);
                 }
-                if phase.is_some_and(|phase| selected_requests[0].phase() != phase) {
+                let cohort_phase = selected_requests[0].phase();
+                if phase.is_some_and(|phase| cohort_phase != phase) {
                     return Ok(None);
                 }
+                let needs_prefix_reprobe =
+                    cohort_phase == Phase::Prefill && self.prefix_alignment().is_some() && {
+                        let publish_epoch = self
+                            .kv_resources
+                            .as_ref()
+                            .map_or(0, PagedKvResources::prefix_publish_epoch);
+                        selected_requests
+                            .iter()
+                            .any(|request| request.needs_prefix_reprobe(publish_epoch))
+                    };
+                let selected_requests = if needs_prefix_reprobe {
+                    drop(selected_requests);
+                    self.refresh_waiting_prefixes(&selection)?;
+                    self.scheduler.selected_items(&selection)
+                } else {
+                    selected_requests
+                };
                 let scheduled_rows = schedule_requests(&selected_requests, self.planning_config())?;
                 if scheduled_rows.is_empty() {
                     return Err(Error::internal(
@@ -2118,6 +2157,36 @@ impl<P: Clone> EngineCore<P> {
         Ok(())
     }
 
+    fn refresh_waiting_prefixes(&mut self, selection: &Selection) -> Result<()> {
+        let Some(resources) = self.kv_resources.as_mut() else {
+            return Ok(());
+        };
+        if resources.prefix_alignment().is_none() {
+            return Ok(());
+        }
+        let publish_epoch = resources.prefix_publish_epoch();
+        let metrics = &mut self.metrics;
+        self.scheduler
+            .try_for_each_selected_waiting_mut(selection, |request| {
+                if !request.needs_prefix_reprobe(publish_epoch) {
+                    return Ok(());
+                }
+                let (Some(pages), Some(identity)) =
+                    (request.cache.as_mut(), request.cache_identity.as_ref())
+                else {
+                    return Ok(());
+                };
+                request.prefix_probe_epoch = publish_epoch;
+                let restored = resources
+                    .reprobe_prefix(pages, &identity.key())
+                    .map_err(Error::from)?;
+                if restored != 0 {
+                    request.apply_restored_prefix(restored, metrics.as_mut());
+                }
+                Ok(())
+            })
+    }
+
     fn estimated_context(&self, request: &Request<P>) -> u32 {
         let future_inputs = request.max_output_tokens.saturating_sub(1);
         let estimated_future = ((future_inputs as f64) * self.new_token_ratio).ceil() as usize;
@@ -2644,6 +2713,7 @@ mod tests {
             prompt: prompt.to_vec(),
             cache_identity: None,
             shared_prefix: 0,
+            prefix_probe_epoch: 0,
             atomic_prefill_spans: Vec::new(),
             resident_tokens: if generated.is_empty() {
                 0

@@ -128,8 +128,9 @@ impl EngineMetricsState {
     }
 
     pub(crate) fn restored(&mut self, request: &mut RequestMetricsState, tokens: u32) {
-        request.cached_tokens += tokens;
-        self.values.prefill_cache_tokens += u64::from(tokens);
+        let previous = request.cached_tokens;
+        request.cached_tokens = tokens;
+        self.values.prefill_cache_tokens += u64::from(tokens.saturating_sub(previous));
     }
 
     pub(crate) fn commit(

@@ -2619,3 +2619,195 @@ fn a_displaced_rejected_request_does_not_block_a_higher_priority_request() {
     assert_eq!(rejected.take_result().unwrap(), [4]);
     assert_eq!(engine.cache_free_parent_count(), Some(3));
 }
+
+#[test]
+fn waiting_requests_reprobe_prefix_cache_after_earlier_prefill_publishes() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    16,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        1,
+        32,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(32),
+            prefill_chunk_size: NonZeroU32::new(32).unwrap(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+
+    let shared_prefix: Vec<u32> = (10..18).collect();
+    let mut first_prompt = shared_prefix.clone();
+    first_prompt.push(99);
+    let mut second_prompt = shared_prefix.clone();
+    second_prompt.extend([100, 101]);
+    let mut scored_submission = input(shared_prefix.into_iter().chain([102]).collect(), 1);
+    scored_submission.prompt_logprobs = true;
+    let unrelated_prompt: Vec<u32> = (50..59).collect();
+
+    let first = engine.submit(input(first_prompt, 1)).unwrap();
+    let second = engine.submit(input(second_prompt, 1)).unwrap();
+    let unrelated = engine.submit(input(unrelated_prompt, 1)).unwrap();
+    let scored = engine.submit(scored_submission).unwrap();
+    assert_eq!(first.cached_tokens(), 0);
+    assert_eq!(second.cached_tokens(), 0);
+    assert_eq!(unrelated.cached_tokens(), 0);
+    assert_eq!(scored.cached_tokens(), 0);
+    // Only the three non-scoring requests probed at submit.
+    assert_eq!(engine.prefix_cache_stats().unwrap().1, 0);
+    assert_eq!(engine.prefix_cache_stats().unwrap().2, 3);
+
+    // Finish `first` so it publishes the shared 8-token prefix.
+    while !first.done() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(first.take_result().unwrap(), [100]);
+
+    // A phase-gated decode step must not mutate or attach prefixes to the
+    // waiting prefill cohort when no decode work exists.
+    assert!(
+        engine
+            .step_phase_with(&mut model, Some(resin_core::Phase::Decode), Ok)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(second.cached_tokens(), 0);
+    assert_eq!(engine.prefix_cache_stats().unwrap().1, 0);
+    assert_eq!(engine.prefix_cache_stats().unwrap().2, 3);
+
+    while !second.done() || !unrelated.done() {
+        engine.step(&mut model).unwrap();
+    }
+
+    assert_eq!(second.take_result().unwrap(), [102]);
+    assert_eq!(unrelated.take_result().unwrap(), [59]);
+    assert_eq!(second.cached_tokens(), 8);
+    assert_eq!(unrelated.cached_tokens(), 0);
+    let second_plan = model
+        .plans
+        .iter()
+        .find(|plan| plan.sequence_ids == [second.id()])
+        .unwrap();
+    assert_eq!(second_plan.context_lengths, [8]);
+    assert_eq!(second_plan.token_ids, [100, 101]);
+
+    // A waiting `prompt_logprobs` request sharing the exact same prefix must
+    // never be re-probed when admitted.
+    let scored_plan = engine.prepare_step(&mut model, None).unwrap().unwrap();
+    assert_eq!(scored_plan.sequence_ids, [scored.id()]);
+    assert_eq!(scored_plan.context_lengths, [0]);
+    assert_eq!(scored.cached_tokens(), 0);
+    assert!(
+        engine
+            .complete_step_with(&mut model, Err(Error::rejected("done")), Ok)
+            .is_err()
+    );
+    // Re-probing `unrelated` on admission must not inflate the miss counter.
+    let (_, hits, misses, _) = engine.prefix_cache_stats().unwrap();
+    assert_eq!(hits, 1);
+    assert_eq!(misses, 3);
+    let metrics = engine.metrics_snapshot().unwrap();
+    assert_eq!(metrics.prefill_cache_tokens, 8);
+    assert_eq!(metrics.prefill_compute_tokens, 20);
+    assert_eq!(metrics.cached_tokens, 8);
+    engine.close(&mut model).unwrap();
+    assert_eq!(engine.cache_free_parent_count(), Some(16));
+}
+
+#[test]
+fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    4,
+                    vec![KvGroupLayout::new(1, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        3,
+        4,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(16),
+            prefill_chunk_size: NonZeroU32::new(6).unwrap(),
+            schedule_conservativeness: 0.0,
+        },
+        true,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    engine.set_prefix_cache_policy(256, 1).unwrap();
+    let mut model = Model::default();
+
+    let warm = engine.submit(input(vec![10, 11, 99], 1)).unwrap();
+    while !warm.done() {
+        engine.step(&mut model).unwrap();
+    }
+
+    let mut running_submission = input(vec![20], 4);
+    running_submission.batch_key = Some(2);
+    let running = engine.submit(running_submission).unwrap();
+    engine.step(&mut model).unwrap();
+
+    // Waiting prefix hit pins 2 of 3 prompt tokens (so double-counting would
+    // exceed prompt_tokens and underflow metrics on completion).
+    let mut cached_submission = input(vec![10, 11, 12], 1);
+    cached_submission.priority = -2;
+    let cached = engine.submit(cached_submission).unwrap();
+    assert_eq!(cached.cached_tokens(), 2);
+    let waiting: Vec<_> = [30, 40]
+        .into_iter()
+        .map(|token| {
+            let mut submission = input(vec![token, token + 1], 1);
+            submission.priority = -1;
+            submission.batch_key = Some(2);
+            engine.submit(submission).unwrap()
+        })
+        .collect();
+
+    while !running.done() || waiting.iter().any(|request| !request.done()) {
+        engine.step(&mut model).unwrap();
+    }
+    assert!(!cached.done());
+    assert!(engine.metrics_snapshot().unwrap().retracted_requests >= 1);
+
+    // Re-warm `[10, 11]` at higher priority so `cached` re-probes and hits
+    // the same 2-token prefix after the publish epoch advances.
+    let mut rewarm_submission = input(vec![10, 11, 98], 1);
+    rewarm_submission.priority = 1;
+    let rewarm = engine.submit(rewarm_submission).unwrap();
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(running.take_result().unwrap(), [21, 22, 23, 24]);
+    assert_eq!(rewarm.take_result().unwrap(), [99]);
+    assert_eq!(cached.take_result().unwrap(), [13]);
+    for request in waiting {
+        assert_eq!(request.take_result().unwrap().len(), 1);
+    }
+    let (_, hits, misses, _) = engine.prefix_cache_stats().unwrap();
+    assert_eq!(hits, 2);
+    assert_eq!(misses, 5);
+    let metrics = engine.metrics_snapshot().unwrap();
+    assert_eq!(metrics.retracted_requests, 1);
+    assert_eq!(metrics.completed_requests, 6);
+    assert_eq!(metrics.prefill_cache_tokens, 2);
+    assert_eq!(metrics.cached_tokens, 2);
+    assert_eq!(metrics.prefill_compute_tokens, 12);
+    engine.close(&mut model).unwrap();
+    assert_eq!(engine.cache_free_parent_count(), Some(4));
+}

@@ -233,6 +233,12 @@ impl PagedKvResources {
         self.checkpoint_interval
     }
 
+    pub(crate) fn prefix_publish_epoch(&self) -> u64 {
+        self.prefix_cache
+            .as_ref()
+            .map_or(0, PrefixCache::publish_epoch)
+    }
+
     pub(crate) fn observe_prompt(&mut self, request: u64, key: &PrefixKey<'_>) -> u32 {
         let maximum = key
             .len()
@@ -638,10 +644,27 @@ impl PagedKvResources {
         state: &mut RequestPages,
         key: &PrefixKey<'_>,
     ) -> Result<u32, CachePoolError> {
+        self.restore_prefix_with_miss_accounting(state, key, true)
+    }
+
+    pub(crate) fn reprobe_prefix(
+        &mut self,
+        state: &mut RequestPages,
+        key: &PrefixKey<'_>,
+    ) -> Result<u32, CachePoolError> {
+        self.restore_prefix_with_miss_accounting(state, key, false)
+    }
+
+    fn restore_prefix_with_miss_accounting(
+        &mut self,
+        state: &mut RequestPages,
+        key: &PrefixKey<'_>,
+        record_miss: bool,
+    ) -> Result<u32, CachePoolError> {
         let Some(mut cache) = self.prefix_cache.take() else {
             return Ok(0);
         };
-        let restored = self.restore_from_cache(&mut cache, state, key);
+        let restored = self.restore_from_cache(&mut cache, state, key, record_miss);
         self.prefix_cache = Some(cache);
         restored
     }
@@ -651,12 +674,18 @@ impl PagedKvResources {
         cache: &mut PrefixCache<CachedPages>,
         state: &mut RequestPages,
         key: &PrefixKey<'_>,
+        record_miss: bool,
     ) -> Result<u32, CachePoolError> {
         let maximum = key
             .len()
             .saturating_sub(self.layout.replay_suffix_tokens() as usize);
         let pool = &mut self.pool;
-        let Some((length, snapshot)) = cache.find(key, maximum) else {
+        let found = if record_miss {
+            cache.find(key, maximum)
+        } else {
+            cache.find_reprobe(key, maximum)
+        };
+        let Some((length, snapshot)) = found else {
             return Ok(0);
         };
         let mut private = if !self.state_demands.is_empty() {
