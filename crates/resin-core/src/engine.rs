@@ -280,12 +280,14 @@ fn complete_request_lease(
     state: &Arc<Mutex<RequestLeaseState>>,
     result: Result<Vec<u32>>,
     cancelled: bool,
+    cached_tokens: u32,
 ) {
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.done = true;
     state.cancelled = cancelled;
+    state.cached_tokens = cached_tokens;
     state.result = Some(result);
 }
 
@@ -385,6 +387,7 @@ struct Request<P> {
     prefix_probe_epoch: u64,
     atomic_prefill_spans: Vec<(u32, u32)>,
     resident_tokens: u32,
+    used_cached_tokens: u32,
     generated: Vec<u32>,
     max_output_tokens: usize,
     stop_token_ids: Vec<u32>,
@@ -438,15 +441,16 @@ impl<P> Request<P> {
         self.max_output_tokens > 0 && self.generated.is_empty()
     }
 
-    fn apply_restored_prefix(&mut self, restored: u32, metrics: Option<&mut EngineMetricsState>) {
+    fn apply_restored_prefix(&mut self, restored: u32) {
         self.resident_tokens = restored;
+        self.set_lease_cached_tokens(restored.max(self.used_cached_tokens));
+    }
+
+    fn set_lease_cached_tokens(&self, tokens: u32) {
         self.lease
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cached_tokens = restored;
-        if let (Some(metrics), Some(state)) = (metrics, self.metrics.as_mut()) {
-            metrics.restored(state, restored);
-        }
+            .cached_tokens = tokens;
     }
 
     fn needs_prefix_reprobe(&self, publish_epoch: u64) -> bool {
@@ -686,7 +690,7 @@ impl<P: Clone> EngineCore<P> {
                 let mut request = self.storage_waiting.swap_remove(index);
                 if count != 0 {
                     std::mem::swap(&mut request.cache, &mut pages);
-                    request.apply_restored_prefix(count, self.metrics.as_mut());
+                    request.apply_restored_prefix(count);
                 }
                 self.scheduler.restore_rejected(vec![request]);
             }
@@ -1061,7 +1065,6 @@ impl<P: Clone> EngineCore<P> {
         let metrics = self.metrics.as_mut().map(|metrics| {
             metrics.submit(
                 token_ids.len() as u32,
-                resident_tokens,
                 submitted_at.expect("metrics-enabled submission has a timestamp"),
             )
         });
@@ -1086,6 +1089,7 @@ impl<P: Clone> EngineCore<P> {
             prefix_probe_epoch,
             atomic_prefill_spans,
             resident_tokens,
+            used_cached_tokens: 0,
             generated: Vec::new(),
             max_output_tokens,
             stop_token_ids,
@@ -1928,25 +1932,31 @@ impl<P: Clone> EngineCore<P> {
         // Logical progress becomes visible only after every fallible physical
         // cleanup step has completed.
         let committed_at = self.metrics.as_ref().map(|_| Instant::now());
-        if let Some(metrics) = &mut self.metrics {
-            let now = committed_at.expect("metrics-enabled commit has a timestamp");
-            let prepared_at = batch
-                .prepared_at
-                .expect("metrics-enabled batch has a timestamp");
-            for ((row, progress), &finished) in
-                batch.rows.iter_mut().zip(&prepared_progress).zip(&retired)
-            {
-                if row.terminal {
-                    continue;
-                }
+        for ((row, progress), &finished) in
+            batch.rows.iter_mut().zip(prepared_progress).zip(&retired)
+        {
+            if row.terminal {
+                continue;
+            }
+            let request = &mut row.request;
+            let prefill = row.scheduled.phase == Phase::Prefill;
+            // Waiting requests only have resident KV from a cache restore.
+            let reused_tokens = if prefill && !request.is_running() {
+                row.scheduled.token_start()
+            } else {
+                0
+            };
+            request.used_cached_tokens = request.used_cached_tokens.max(reused_tokens);
+            if let Some(metrics) = &mut self.metrics {
+                let state = request.metrics.as_mut().expect("metrics-enabled request");
+                metrics.record_prefix_reuse(state, reused_tokens);
                 metrics.commit(
-                    row.request
-                        .metrics
-                        .as_mut()
-                        .expect("metrics-enabled request"),
-                    prepared_at,
-                    now,
-                    if row.scheduled.phase == Phase::Prefill {
+                    state,
+                    batch
+                        .prepared_at
+                        .expect("metrics-enabled batch has a timestamp"),
+                    committed_at.expect("metrics-enabled commit has a timestamp"),
+                    if prefill {
                         row.scheduled.token_count().get()
                     } else {
                         0
@@ -1955,8 +1965,9 @@ impl<P: Clone> EngineCore<P> {
                     finished,
                 );
             }
+            request.resident_tokens = progress.resident_tokens;
+            request.generated.extend_from_slice(progress.sampled_tokens);
         }
-        Self::apply_scheduled_progress(&mut batch.rows, prepared_progress);
         for (row, updates) in batch.rows.iter().zip(prompt_updates) {
             if updates.is_empty() {
                 continue;
@@ -1992,6 +2003,7 @@ impl<P: Clone> EngineCore<P> {
                         &row.request.lease,
                         Ok(std::mem::take(&mut row.request.generated)),
                         false,
+                        row.request.used_cached_tokens,
                     );
                     row.terminal = true;
                 } else {
@@ -2014,7 +2026,12 @@ impl<P: Clone> EngineCore<P> {
                 let request = row.request;
                 if retire {
                     if !row.terminal {
-                        complete_request_lease(&request.lease, Ok(request.generated), false);
+                        complete_request_lease(
+                            &request.lease,
+                            Ok(request.generated),
+                            false,
+                            request.used_cached_tokens,
+                        );
                     }
                 } else {
                     survivors.push(request);
@@ -2077,7 +2094,12 @@ impl<P: Clone> EngineCore<P> {
             }
             let cancelled = failure.is_none();
             let result = failure.map_or_else(|| Ok(request.generated), Err);
-            complete_request_lease(&request.lease, result, cancelled);
+            complete_request_lease(
+                &request.lease,
+                result,
+                cancelled,
+                request.used_cached_tokens,
+            );
             let idle = !self.has_work();
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
@@ -2169,7 +2191,6 @@ impl<P: Clone> EngineCore<P> {
             return Ok(());
         }
         let publish_epoch = resources.prefix_publish_epoch();
-        let metrics = &mut self.metrics;
         self.scheduler
             .try_for_each_selected_waiting_mut(selection, |request| {
                 if !request.needs_prefix_reprobe(publish_epoch) {
@@ -2185,7 +2206,7 @@ impl<P: Clone> EngineCore<P> {
                     .reprobe_prefix(pages, &identity.key())
                     .map_err(Error::from)?;
                 if restored != 0 {
-                    request.apply_restored_prefix(restored, metrics.as_mut());
+                    request.apply_restored_prefix(restored);
                 }
                 Ok(())
             })
@@ -2323,6 +2344,7 @@ impl<P: Clone> EngineCore<P> {
             return Err(error);
         }
         request.resident_tokens = 0;
+        request.set_lease_cached_tokens(request.used_cached_tokens);
         if let Some(metrics) = &mut self.metrics {
             metrics.retract();
         }
@@ -2409,7 +2431,12 @@ impl<P: Clone> EngineCore<P> {
                 );
                 return Err(error);
             }
-            complete_request_lease(&request.lease, Ok(request.generated), true);
+            complete_request_lease(
+                &request.lease,
+                Ok(request.generated),
+                true,
+                request.used_cached_tokens,
+            );
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
             }
@@ -2502,16 +2529,6 @@ impl<P: Clone> EngineCore<P> {
             });
         }
         Ok(prepared)
-    }
-
-    fn apply_scheduled_progress(rows: &mut [BatchRow<P>], prepared: Vec<PreparedProgress<'_>>) {
-        assert_eq!(rows.len(), prepared.len());
-        for (row, progress) in rows.iter_mut().zip(prepared) {
-            row.request.resident_tokens = progress.resident_tokens;
-            row.request
-                .generated
-                .extend_from_slice(progress.sampled_tokens);
-        }
     }
 
     fn validate_runner_output(
@@ -2738,6 +2755,7 @@ mod tests {
             } else {
                 (prompt.len() + generated.len() - 1) as u32
             },
+            used_cached_tokens: 0,
             generated: generated.to_vec(),
             max_output_tokens: 8,
             stop_token_ids: Vec::new(),

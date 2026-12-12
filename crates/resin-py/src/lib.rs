@@ -807,7 +807,9 @@ impl RequestLease {
     fn cancelled(&self) -> bool {
         self.inner.cancelled()
     }
-    /// Number of prompt tokens restored from the prefix cache at admission.
+    /// Number of cached prompt tokens available or already reused.
+    ///
+    /// After completion, this counts the prompt tokens reused by committed prefill.
     #[getter]
     fn cached_tokens(&self) -> u32 {
         self.inner.cached_tokens()

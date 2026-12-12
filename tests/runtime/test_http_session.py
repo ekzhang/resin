@@ -3,10 +3,12 @@
 import json
 from collections.abc import Sequence
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from http_packets import admit_and_wait, decoded_events, ingress
 from output_helpers import forward_output
+from test_flat_cache import RecordingCachedRunner
 
 import resin
 from resin import BatchPhase, Engine
@@ -407,3 +409,46 @@ def test_http_priority_survives_transport_and_orders_waiting_admission():
     assert completed == ["high", "same", "default", "null", "low"]
     session.close()
     engine.close()
+
+
+def test_http_usage_includes_prefix_restored_at_admission():
+    prompt_recipe = SimpleNamespace(
+        tokenizer=None,
+        stop_token_ids=[],
+        render=lambda *args, **kwargs: resin.recipe.RenderedPrompt([1, 2, 3, 4, 5]),
+        create_parser=lambda prompt: SimpleNamespace(feed=lambda ids: []),
+    )
+    runner = RecordingCachedRunner(
+        resin.CacheLayout(parent_capacity=32, groups=[resin.CacheGroupLayout(2)])
+    )
+    request = {
+        "model": "test",
+        "messages": [],
+        "tools": [],
+        "max_output_tokens": 1,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "logprobs": False,
+        "top_logprobs": 0,
+        "prompt_logprobs": False,
+        "stop": [],
+        "extra": {},
+    }
+    packet = ingress(
+        [{**request, "id": "first", "priority": 1}, {**request, "id": "waiting"}]
+    )
+    with Engine(runner, max_running_requests=1, prefix_cache=True) as engine:
+        session = _HttpSession(engine, prompt_recipe)
+        try:
+            admit_and_wait(session, packet, expected=2)
+            assert engine.active_request_count == 2
+            completed = {}
+            for _ in range(8):
+                if not engine.has_work():
+                    break
+                for request_id, event in decoded_events(session.process(engine.step())):
+                    if event["type"] == "finished":
+                        completed[request_id] = event["data"]["cached_tokens"]
+            assert completed == {"first": 0, "waiting": 4}
+        finally:
+            session.close()

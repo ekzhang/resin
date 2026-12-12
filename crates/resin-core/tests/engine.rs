@@ -2903,6 +2903,7 @@ fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
     cached_submission.priority = -2;
     let cached = engine.submit(cached_submission).unwrap();
     assert_eq!(cached.cached_tokens(), 2);
+    assert_eq!(engine.metrics_snapshot().unwrap().prefill_cache_tokens, 0);
     let waiting: Vec<_> = [30, 40]
         .into_iter()
         .map(|token| {
@@ -2917,6 +2918,7 @@ fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
         engine.step(&mut model).unwrap();
     }
     assert!(!cached.done());
+    assert_eq!(cached.cached_tokens(), 0);
     assert!(engine.metrics_snapshot().unwrap().retracted_requests >= 1);
 
     // Re-warm `[10, 11]` at higher priority so `cached` re-probes and hits
@@ -2942,6 +2944,79 @@ fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
     assert_eq!(metrics.prefill_cache_tokens, 2);
     assert_eq!(metrics.cached_tokens, 2);
     assert_eq!(metrics.prefill_compute_tokens, 12);
+    engine.close(&mut model).unwrap();
+    assert_eq!(engine.cache_free_parent_count(), Some(4));
+}
+
+#[test]
+fn retracted_prefix_that_never_ran_does_not_count_as_reuse() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    4,
+                    vec![KvGroupLayout::new(1, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        2,
+        4,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(1),
+            prefill_chunk_size: NonZeroU32::new(1).unwrap(),
+            schedule_conservativeness: 0.0,
+        },
+        true,
+    )
+    .unwrap();
+    engine.enable_metrics().unwrap();
+    let mut model = Model::default();
+
+    let first = engine.submit(input(vec![20], 4)).unwrap();
+    let cached = engine.submit(input(vec![10, 11, 12], 1)).unwrap();
+    let mut warm_input = input(vec![10, 11, 99], 1);
+    warm_input.priority = 1;
+    let warm = engine.submit(warm_input).unwrap();
+    assert_eq!(cached.cached_tokens(), 0);
+
+    for _ in 0..3 {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(warm.take_result().unwrap(), [100]);
+    engine.step(&mut model).unwrap();
+
+    // The re-probe attaches the prefix before the token budget defers this row.
+    assert_eq!(model.plans.last().unwrap().sequence_ids, [first.id()]);
+    assert_eq!(cached.cached_tokens(), 2);
+    assert_eq!(engine.metrics_snapshot().unwrap().prefill_cache_tokens, 0);
+
+    let mut higher = input(vec![30], 3);
+    higher.priority = 2;
+    let higher = engine.submit(higher).unwrap();
+
+    for _ in 0..30 {
+        if !engine.has_work() {
+            break;
+        }
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(first.take_result().unwrap(), [21, 22, 23, 24]);
+    assert_eq!(higher.take_result().unwrap(), [31, 32, 33]);
+    assert_eq!(cached.take_result().unwrap(), [13]);
+    let first_cached_plan = model
+        .plans
+        .iter()
+        .find(|plan| plan.sequence_ids == [cached.id()])
+        .unwrap();
+    assert_eq!(first_cached_plan.context_lengths, [0]);
+    assert_eq!(cached.cached_tokens(), 0);
+    let metrics = engine.metrics_snapshot().unwrap();
+    assert!(metrics.retracted_requests > 0);
+    assert_eq!(metrics.prefill_cache_tokens, 0);
+    assert_eq!(metrics.cached_tokens, 0);
     engine.close(&mut model).unwrap();
     assert_eq!(engine.cache_free_parent_count(), Some(4));
 }
