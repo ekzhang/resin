@@ -104,18 +104,36 @@ impl<T: Schedulable> Scheduler<T> {
         self.selection(selected)
     }
 
-    fn selection(&self, selected: Vec<SelectedIdentity>) -> (Vec<&T>, Selection) {
-        let items = selected
+    fn selected_items(&self, selection: &Selection) -> Vec<&T> {
+        selection
+            .selected
             .iter()
             .map(|identity| &self.ready[identity.index])
-            .collect();
-        (
-            items,
-            Selection {
-                epoch: self.epoch,
-                selected,
-            },
-        )
+            .collect()
+    }
+
+    /// Update request data in place while preserving the selected cohort.
+    pub(crate) fn try_update_selected<E>(
+        &mut self,
+        selection: &Selection,
+        mut update: impl FnMut(&mut T) -> Result<(), E>,
+    ) -> Result<Vec<&T>, E> {
+        assert_eq!(
+            selection.epoch, self.epoch,
+            "ready queue changed after its dispatch cohort was selected"
+        );
+        for identity in &selection.selected {
+            update(&mut self.ready[identity.index])?;
+        }
+        Ok(self.selected_items(selection))
+    }
+
+    fn selection(&self, selected: Vec<SelectedIdentity>) -> (Vec<&T>, Selection) {
+        let selection = Selection {
+            epoch: self.epoch,
+            selected,
+        };
+        (self.selected_items(&selection), selection)
     }
 
     pub fn take_selected(&mut self, selection: Selection) -> Vec<T> {
@@ -712,5 +730,29 @@ mod tests {
         scheduler.enqueue(item(4, 0, None, Phase::Prefill));
         scheduler.restore_rejected(rejected);
         assert_eq!(ready_ids(&scheduler), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn selected_update_skips_unselected_items() {
+        let mut running = item(1, 0, Some(7), Phase::Prefill);
+        running.running = true;
+        let waiting_a = item(2, 0, Some(7), Phase::Prefill);
+        let waiting_b = item(3, 0, Some(7), Phase::Prefill);
+        let mut scheduler = scheduler(3, vec![running, waiting_a, waiting_b]);
+
+        let (_, mut selection) = scheduler.selected();
+        selection.truncate(2);
+        let mut visited = Vec::new();
+        let selected = scheduler
+            .try_update_selected(&selection, |item| -> Result<(), ()> {
+                visited.push(item.id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, [1, 2]);
+        assert_eq!(
+            selected.iter().map(|item| item.id).collect::<Vec<_>>(),
+            visited
+        );
     }
 }

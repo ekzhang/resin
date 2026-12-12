@@ -952,7 +952,9 @@ class RequestLease:
     @property
     def cached_tokens(self, /) -> int:
         """
-        Number of prompt tokens restored from the prefix cache at admission.
+        Number of cached prompt tokens available or already reused.
+
+        After completion, this counts the prompt tokens reused by committed prefill.
         """
     @property
     def cancelled(self, /) -> bool: ...

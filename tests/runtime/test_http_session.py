@@ -7,6 +7,7 @@ from threading import Event
 import pytest
 from http_packets import admit_and_wait, decoded_events, ingress
 from output_helpers import forward_output
+from test_flat_cache import RecordingCachedRunner
 
 import resin
 from resin import BatchPhase, Engine
@@ -345,26 +346,9 @@ def test_canceling_an_in_flight_render_acknowledges_release_after_it_finishes():
             session.close()
 
 
-def test_http_priority_survives_transport_and_orders_waiting_admission():
-    class Recipe:
-        tokenizer = None
-        stop_token_ids = []
-
-        def render(self, messages, *, tools=(), options=None):
-            return resin.recipe.RenderedPrompt([1])
-
-        def create_parser(self, prompt):
-            class Parser:
-                def feed(self, ids):
-                    return []
-
-            return Parser()
-
-    class Runner:
-        def forward(self, plan):
-            return forward_output([2] * plan.num_sequences)
-
-    request = {
+def _one_token_request(request_id, **overrides):
+    return {
+        "id": request_id,
         "model": "test",
         "messages": [],
         "tools": [],
@@ -380,14 +364,40 @@ def test_http_priority_survives_transport_and_orders_waiting_admission():
         "stop": [],
         "reasoning_effort": None,
         "extra": {},
+        **overrides,
     }
+
+
+class _FixedPromptRecipe:
+    tokenizer = None
+    stop_token_ids: list[int] = []
+
+    def __init__(self, token_ids: list[int]):
+        self.token_ids = token_ids
+
+    def render(self, messages, *, tools=(), options=None):
+        return resin.recipe.RenderedPrompt(self.token_ids)
+
+    def create_parser(self, prompt):
+        class Parser:
+            def feed(self, ids):
+                return []
+
+        return Parser()
+
+
+def test_http_priority_survives_transport_and_orders_waiting_admission():
+    class Runner:
+        def forward(self, plan):
+            return forward_output([2] * plan.num_sequences)
+
     packet = ingress(
         [
-            {**request, "id": "low", "priority": -(2**31)},
-            {**request, "id": "default"},
-            {**request, "id": "null", "priority": None},
-            {**request, "id": "high", "priority": 2**31 - 1},
-            {**request, "id": "same", "priority": 2**31 - 1},
+            _one_token_request("low", priority=-(2**31)),
+            _one_token_request("default"),
+            _one_token_request("null", priority=None),
+            _one_token_request("high", priority=2**31 - 1),
+            _one_token_request("same", priority=2**31 - 1),
         ]
     )
     from resin._resin import _HttpIngress
@@ -395,7 +405,7 @@ def test_http_priority_survives_transport_and_orders_waiting_admission():
     packet = _HttpIngress.from_bytes(packet.to_bytes())
     engine = Engine(Runner(), max_running_requests=1)
     # Multiple workers may finish out of ingress order, as in the local server.
-    session = _HttpSession(engine, Recipe(), render_workers=1)
+    session = _HttpSession(engine, _FixedPromptRecipe([1]), render_workers=1)
     admit_and_wait(session, packet, expected=5)
     completed = []
     while engine.has_work():
@@ -407,3 +417,27 @@ def test_http_priority_survives_transport_and_orders_waiting_admission():
     assert completed == ["high", "same", "default", "null", "low"]
     session.close()
     engine.close()
+
+
+def test_http_usage_includes_prefix_restored_at_admission():
+    runner = RecordingCachedRunner(
+        resin.CacheLayout(parent_capacity=32, groups=[resin.CacheGroupLayout(2)])
+    )
+    packet = ingress(
+        [_one_token_request("first", priority=1), _one_token_request("waiting")]
+    )
+    with Engine(runner, max_running_requests=1, prefix_cache=True) as engine:
+        session = _HttpSession(engine, _FixedPromptRecipe([1, 2, 3, 4, 5]))
+        try:
+            admit_and_wait(session, packet, expected=2)
+            assert engine.active_request_count == 2
+            completed = {}
+            for _ in range(8):
+                if not engine.has_work():
+                    break
+                for request_id, event in decoded_events(session.process(engine.step())):
+                    if event["type"] == "finished":
+                        completed[request_id] = event["data"]["cached_tokens"]
+            assert completed == {"first": 0, "waiting": 4}
+        finally:
+            session.close()

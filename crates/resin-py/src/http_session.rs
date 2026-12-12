@@ -165,7 +165,6 @@ struct ActiveRequest {
     started: Instant,
     first_token_at: Option<Instant>,
     input_tokens: usize,
-    cached_tokens: usize,
     output_tokens: usize,
     last_source: u32,
     stream: StreamOutput,
@@ -447,10 +446,7 @@ impl Session {
                 None,
                 request.cache_salt.clone(),
             )?;
-            let lease_ref = lease.bind(py).borrow();
-            let request_id = lease_ref.request_id();
-            let cached_tokens = lease_ref.cached_tokens() as usize;
-            drop(lease_ref);
+            let request_id = lease.bind(py).borrow().request_id();
             Ok::<_, PyErr>((
                 request_id,
                 ActiveRequest {
@@ -464,7 +460,6 @@ impl Session {
                     started: enqueued_at,
                     first_token_at: None,
                     input_tokens,
-                    cached_tokens,
                     output_tokens: 0,
                     last_source: 0,
                     stream: StreamOutput::default(),
@@ -662,10 +657,12 @@ impl Session {
                 if let Some(metrics) = &self.metrics {
                     metrics.observe_completed(request.started.elapsed().as_secs_f64());
                 }
+                let cached_tokens =
+                    Python::attach(|py| request.lease.bind(py).borrow().cached_tokens()) as usize;
                 send(GenerationEvent::Finished {
                     reason,
                     input_tokens: request.input_tokens,
-                    cached_tokens: request.cached_tokens,
+                    cached_tokens,
                     output_tokens: request.output_tokens,
                     elapsed_ms: request.started.elapsed().as_secs_f64() * 1000.0,
                     generation_elapsed_ms: request

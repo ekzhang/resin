@@ -107,29 +107,24 @@ impl EngineMetricsState {
         self.stopped_at = Some(now);
     }
 
-    pub(crate) fn submit(
-        &mut self,
-        prompt_tokens: u32,
-        cached_tokens: u32,
-        now: Instant,
-    ) -> RequestMetricsState {
+    pub(crate) fn submit(&mut self, prompt_tokens: u32, now: Instant) -> RequestMetricsState {
         self.set_idle(false, now);
         self.values.accepted_requests += 1;
-        self.values.prefill_cache_tokens += u64::from(cached_tokens);
         RequestMetricsState {
             submitted_at: now,
             queued_at: Some(now),
             first_token_at: None,
             last_token_at: None,
             prompt_tokens,
-            cached_tokens,
+            cached_tokens: 0,
             output_tokens: 0,
         }
     }
 
-    pub(crate) fn restored(&mut self, request: &mut RequestMetricsState, tokens: u32) {
-        request.cached_tokens += tokens;
-        self.values.prefill_cache_tokens += u64::from(tokens);
+    pub(crate) fn record_prefix_reuse(&mut self, request: &mut RequestMetricsState, tokens: u32) {
+        let previous = request.cached_tokens;
+        request.cached_tokens = previous.max(tokens);
+        self.values.prefill_cache_tokens += u64::from(request.cached_tokens - previous);
     }
 
     pub(crate) fn commit(
@@ -207,10 +202,28 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn prefix_reuse_counts_each_prompt_token_once_across_replays() {
+        let mut metrics = EngineMetricsState::new();
+        let now = metrics.started_at;
+        let mut request = metrics.submit(10, now);
+        for restored in [8, 4, 8] {
+            metrics.record_prefix_reuse(&mut request, restored);
+            metrics.commit(&mut request, now, now, 1, 0, false);
+        }
+        metrics.commit(&mut request, now, now, 1, 1, true);
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.prefill_cache_tokens, 8);
+        assert_eq!(snapshot.cached_tokens, 8);
+        assert_eq!(snapshot.uncached_prompt_tokens_histogram.sum, 2.0);
+    }
+
+    #[test]
     fn token_weighted_intervals_and_request_tpot_have_distinct_denominators() {
         let mut metrics = EngineMetricsState::new();
         let start = metrics.started_at;
-        let mut request = metrics.submit(12, 8, start);
+        let mut request = metrics.submit(12, start);
+        metrics.record_prefix_reuse(&mut request, 8);
         for (prepared, completed, prefill, output, finished) in
             [(20, 100, 4, 1, false), (100, 160, 0, 3, true)]
         {

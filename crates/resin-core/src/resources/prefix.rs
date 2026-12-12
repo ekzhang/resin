@@ -185,6 +185,7 @@ pub(crate) struct PrefixCache<T> {
     hits: u64,
     misses: u64,
     evictions: u64,
+    publish_epoch: u64,
 }
 
 impl<T> PrefixCache<T> {
@@ -199,6 +200,7 @@ impl<T> PrefixCache<T> {
             hits: 0,
             misses: 0,
             evictions: 0,
+            publish_epoch: 0,
         }
     }
 
@@ -206,10 +208,15 @@ impl<T> PrefixCache<T> {
         self.alignment
     }
 
+    pub(crate) const fn publish_epoch(&self) -> u64 {
+        self.publish_epoch
+    }
+
     pub(crate) fn find(
         &mut self,
         key: &PrefixKey<'_>,
         max_prefix_tokens: usize,
+        record_miss: bool,
     ) -> Option<(u32, &T)> {
         let alignment = self.alignment as usize;
         let usable = key.len().saturating_sub(1).min(max_prefix_tokens) / alignment * alignment;
@@ -227,7 +234,9 @@ impl<T> PrefixCache<T> {
                 ));
             }
         }
-        self.misses = self.misses.saturating_add(1);
+        if record_miss {
+            self.misses = self.misses.saturating_add(1);
+        }
         None
     }
 
@@ -250,6 +259,8 @@ impl<T> PrefixCache<T> {
         let replaced = self.entries.put(head, CachedPrefix { value, retained });
         if replaced.is_some() {
             self.release_link(head);
+        } else {
+            self.publish_epoch = self.publish_epoch.wrapping_add(1);
         }
         replaced.map(|entry| entry.value)
     }
@@ -433,7 +444,7 @@ mod tests {
             let key = identity.key();
             let mut cache = PrefixCache::new(4);
             cache.insert(&key.prefix(32), 7);
-            assert_eq!(cache.find(&key, usize::MAX), Some((32, &7)));
+            assert_eq!(cache.find(&key, usize::MAX, true), Some((32, &7)));
         }
     }
 
@@ -470,9 +481,9 @@ mod tests {
         {
             let namespace = PrefixKey::namespace(salt);
             let key = PrefixKey::new(&[1, 2, 3], &namespace);
-            assert_eq!(cache.find(&key.prefix(3), usize::MAX), None);
+            assert_eq!(cache.find(&key.prefix(3), usize::MAX, true), None);
             cache.insert(&key.prefix(2), value);
-            assert_eq!(cache.find(&key, usize::MAX), Some((2, &value)));
+            assert_eq!(cache.find(&key, usize::MAX, true), Some((2, &value)));
         }
         for value in 0..4 {
             assert_eq!(cache.evict_lru(), Some(value));
@@ -486,7 +497,10 @@ mod tests {
         cache.insert(&key(&[1]), "one");
         cache.insert(&key(&[2]), "two");
         cache.insert(&key(&[3]), "three");
-        assert_eq!(cache.find(&key(&[1, 99]), usize::MAX), Some((1, &"one")));
+        assert_eq!(
+            cache.find(&key(&[1, 99]), usize::MAX, true),
+            Some((1, &"one"))
+        );
         assert_eq!(cache.insert(&key(&[2]), "new two"), Some("two"));
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.evict_lru(), Some("three"));
@@ -504,9 +518,9 @@ mod tests {
         for end in [4, 8, 12] {
             cache.insert(&key(&tokens[..end]), end);
         }
-        assert_eq!(cache.find(&key(&tokens), 8), Some((8, &8)));
-        assert_eq!(cache.find(&key(&tokens), 7), Some((4, &4)));
-        assert_eq!(cache.find(&key(&tokens), 0), None);
+        assert_eq!(cache.find(&key(&tokens), 8, true), Some((8, &8)));
+        assert_eq!(cache.find(&key(&tokens), 7, true), Some((4, &4)));
+        assert_eq!(cache.find(&key(&tokens), 0, true), None);
     }
 
     #[test]
@@ -516,13 +530,19 @@ mod tests {
         cache.insert(&key(&[1, 2]), 2);
         cache.insert(&key(&[1, 2, 3]), 3);
         assert_eq!(cache.evict_lru(), Some(1));
-        assert_eq!(cache.find(&key(&[1, 2, 99]), usize::MAX), Some((2, &2)));
+        assert_eq!(
+            cache.find(&key(&[1, 2, 99]), usize::MAX, true),
+            Some((2, &2))
+        );
         assert_eq!(cache.evict_lru(), Some(3));
         assert_eq!(cache.evict_lru(), Some(2));
         assert!(cache.entries.is_empty());
 
         cache.insert(&key(&[4, 5]), 4);
-        assert_eq!(cache.find(&key(&[4, 5, 99]), usize::MAX), Some((2, &4)));
+        assert_eq!(
+            cache.find(&key(&[4, 5, 99]), usize::MAX, true),
+            Some((2, &4))
+        );
         assert_eq!(cache.evict_lru(), Some(4));
         assert!(cache.entries.is_empty());
     }
@@ -552,10 +572,10 @@ mod tests {
         // The endpoint retains ancestry, but no KV exists at the fork yet.
         assert_eq!(cache.observe(2, &branch), 4);
         assert!(cache.is_shared(&original.prefix(4)));
-        assert_eq!(cache.find(&branch, usize::MAX), None);
+        assert_eq!(cache.find(&branch, usize::MAX, true), None);
         cache.insert_with_retention(&branch.prefix(4), "recomputed fork", false);
         assert_eq!(
-            cache.find(&branch, usize::MAX),
+            cache.find(&branch, usize::MAX, true),
             Some((4, &"recomputed fork"))
         );
         assert_eq!(cache.remove_transient(branch.prefix(4).hash(2)), None);

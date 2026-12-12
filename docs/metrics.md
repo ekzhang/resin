@@ -119,10 +119,10 @@ histograms must not be combined as observations of the same clock.
 
 Completed-request token totals exclude cancellations. Live counters retain
 committed work for requests later cancelled. `prefill_compute` includes replay
-after retraction; `prefill_cache` counts reused prompt tokens at successful
-submission; `decode` counts committed output tokens, including the first token
-produced by prefill. Calculate generation throughput with the live output
-counter's rate over the dashboard window of your choosing.
+after retraction. `prefill_cache` counts prompt tokens reused by committed
+prefill, once per token per request. `decode` counts committed output tokens,
+including the first token produced by prefill. Calculate generation throughput
+with the live output counter's rate over the dashboard window of your choosing.
 
 Metrics carry `model_name` and `engine_type="resin"`. Engine and runner series
 also carry `rank` and `attn_dp_rank`. Logical request observations are emitted
