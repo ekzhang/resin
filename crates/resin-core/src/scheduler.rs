@@ -104,11 +104,7 @@ impl<T: Schedulable> Scheduler<T> {
         self.selection(selected)
     }
 
-    pub fn selected_items(&self, selection: &Selection) -> Vec<&T> {
-        assert_eq!(
-            selection.epoch, self.epoch,
-            "ready queue changed after its dispatch cohort was selected"
-        );
+    fn selected_items(&self, selection: &Selection) -> Vec<&T> {
         selection
             .selected
             .iter()
@@ -116,36 +112,28 @@ impl<T: Schedulable> Scheduler<T> {
             .collect()
     }
 
-    pub fn try_for_each_selected_waiting_mut<E>(
+    /// Update request data in place while preserving the selected cohort.
+    pub(crate) fn try_update_selected<E>(
         &mut self,
         selection: &Selection,
-        mut visit: impl FnMut(&mut T) -> Result<(), E>,
-    ) -> Result<(), E> {
+        mut update: impl FnMut(&mut T) -> Result<(), E>,
+    ) -> Result<Vec<&T>, E> {
         assert_eq!(
             selection.epoch, self.epoch,
             "ready queue changed after its dispatch cohort was selected"
         );
         for identity in &selection.selected {
-            let item = &mut self.ready[identity.index];
-            if !item.is_running() {
-                visit(item)?;
-            }
+            update(&mut self.ready[identity.index])?;
         }
-        Ok(())
+        Ok(self.selected_items(selection))
     }
 
     fn selection(&self, selected: Vec<SelectedIdentity>) -> (Vec<&T>, Selection) {
-        let items = selected
-            .iter()
-            .map(|identity| &self.ready[identity.index])
-            .collect();
-        (
-            items,
-            Selection {
-                epoch: self.epoch,
-                selected,
-            },
-        )
+        let selection = Selection {
+            epoch: self.epoch,
+            selected,
+        };
+        (self.selected_items(&selection), selection)
     }
 
     pub fn take_selected(&mut self, selection: Selection) -> Vec<T> {
@@ -745,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_waiting_visit_skips_running_and_unselected_items() {
+    fn selected_update_skips_unselected_items() {
         let mut running = item(1, 0, Some(7), Phase::Prefill);
         running.running = true;
         let waiting_a = item(2, 0, Some(7), Phase::Prefill);
@@ -755,20 +743,16 @@ mod tests {
         let (_, mut selection) = scheduler.selected();
         selection.truncate(2);
         let mut visited = Vec::new();
-        scheduler
-            .try_for_each_selected_waiting_mut(&selection, |item| -> Result<(), ()> {
+        let selected = scheduler
+            .try_update_selected(&selection, |item| -> Result<(), ()> {
                 visited.push(item.id);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(visited, [2]);
+        assert_eq!(visited, [1, 2]);
         assert_eq!(
-            scheduler
-                .selected_items(&selection)
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            [1, 2]
+            selected.iter().map(|item| item.id).collect::<Vec<_>>(),
+            visited
         );
     }
 }

@@ -276,21 +276,6 @@ impl RequestHandle {
             .ok_or_else(|| Error::internal("request result has already been consumed"))?
     }
 }
-fn complete_request_lease(
-    state: &Arc<Mutex<RequestLeaseState>>,
-    result: Result<Vec<u32>>,
-    cancelled: bool,
-    cached_tokens: u32,
-) {
-    let mut state = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.done = true;
-    state.cancelled = cancelled;
-    state.cached_tokens = cached_tokens;
-    state.result = Some(result);
-}
-
 /// Frontends normalize media and sampling into token controls and an opaque payload.
 #[derive(Clone, Debug)]
 pub struct Submission<P> {
@@ -453,14 +438,41 @@ impl<P> Request<P> {
             .cached_tokens = tokens;
     }
 
+    fn finish(&mut self, failure: Option<Error>, cancelled: bool) {
+        let mut state = self
+            .lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.done = true;
+        state.cancelled = cancelled;
+        state.cached_tokens = self.used_cached_tokens;
+        state.result = Some(failure.map_or_else(|| Ok(std::mem::take(&mut self.generated)), Err));
+    }
+
     fn needs_prefix_reprobe(&self, publish_epoch: u64) -> bool {
         !self.is_running()
             && self.resident_tokens == 0
             && self.generated.is_empty()
             && !self.prompt_logprobs
             && self.prefix_probe_epoch != publish_epoch
-            && self.cache.is_some()
             && self.cache_identity.is_some()
+    }
+
+    fn refresh_prefix(
+        &mut self,
+        resources: &mut PagedKvResources,
+        publish_epoch: u64,
+    ) -> Result<()> {
+        if self.needs_prefix_reprobe(publish_epoch)
+            && let (Some(pages), Some(identity)) = (&mut self.cache, &self.cache_identity)
+        {
+            self.prefix_probe_epoch = publish_epoch;
+            let restored = resources.reprobe_prefix(pages, &identity.key())?;
+            if restored != 0 {
+                self.apply_restored_prefix(restored);
+            }
+        }
+        Ok(())
     }
 
     /// Check the frozen row both before execution and before committing progress.
@@ -1071,7 +1083,8 @@ impl<P: Clone> EngineCore<P> {
         let prefix_probe_epoch = self
             .kv_resources
             .as_ref()
-            .map_or(0, PagedKvResources::prefix_publish_epoch);
+            .and_then(PagedKvResources::prefix_publish_epoch)
+            .unwrap_or_default();
         self.scheduler.enqueue(Request {
             metrics,
             prompt_logprobs,
@@ -1430,26 +1443,30 @@ impl<P: Clone> EngineCore<P> {
                 if phase.is_some_and(|phase| cohort_phase != phase) {
                     return Ok(None);
                 }
-                let needs_prefix_reprobe =
-                    cohort_phase == Phase::Prefill && self.prefix_alignment().is_some() && {
-                        let publish_epoch = self
-                            .kv_resources
-                            .as_ref()
-                            .map_or(0, PagedKvResources::prefix_publish_epoch);
-                        selected_requests
-                            .iter()
-                            .any(|request| request.needs_prefix_reprobe(publish_epoch))
-                    };
-                let selected_requests = if needs_prefix_reprobe {
+                let planning_config = self.planning_config();
+                let selected_requests = if cohort_phase == Phase::Prefill
+                    && let Some(epoch) = self
+                        .kv_resources
+                        .as_ref()
+                        .and_then(PagedKvResources::prefix_publish_epoch)
+                    && selected_requests
+                        .iter()
+                        .any(|request| request.needs_prefix_reprobe(epoch))
+                {
                     drop(selected_requests);
-                    self.refresh_waiting_prefixes(&selection)?;
-                    self.scheduler.selected_items(&selection)
+                    let resources = self
+                        .kv_resources
+                        .as_mut()
+                        .expect("prefix cache uses KV resources");
+                    self.scheduler.try_update_selected(&selection, |request| {
+                        request.refresh_prefix(resources, epoch)
+                    })?
                 } else {
                     selected_requests
                 };
                 let scheduled_rows = schedule_requests(
                     &selected_requests,
-                    self.planning_config(),
+                    planning_config,
                     self.runner_config.continuation_prefill,
                 )?;
                 if scheduled_rows.is_empty() {
@@ -1999,12 +2016,7 @@ impl<P: Clone> EngineCore<P> {
                 .expect("successor consumes one lease issue");
             for (slot, (row, retire)) in batch.rows.iter_mut().zip(retired).enumerate() {
                 if retire {
-                    complete_request_lease(
-                        &row.request.lease,
-                        Ok(std::mem::take(&mut row.request.generated)),
-                        false,
-                        row.request.used_cached_tokens,
-                    );
+                    row.request.finish(None, false);
                     row.terminal = true;
                 } else {
                     let position = row.request.resident_tokens;
@@ -2023,15 +2035,10 @@ impl<P: Clone> EngineCore<P> {
             self.in_flight = Some(batch);
         } else {
             for (row, retire) in batch.rows.drain(..).zip(retired) {
-                let request = row.request;
+                let mut request = row.request;
                 if retire {
                     if !row.terminal {
-                        complete_request_lease(
-                            &request.lease,
-                            Ok(request.generated),
-                            false,
-                            request.used_cached_tokens,
-                        );
+                        request.finish(None, false);
                     }
                 } else {
                     survivors.push(request);
@@ -2093,13 +2100,7 @@ impl<P: Clone> EngineCore<P> {
                 return Err(error);
             }
             let cancelled = failure.is_none();
-            let result = failure.map_or_else(|| Ok(request.generated), Err);
-            complete_request_lease(
-                &request.lease,
-                result,
-                cancelled,
-                request.used_cached_tokens,
-            );
+            request.finish(failure, cancelled);
             let idle = !self.has_work();
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
@@ -2181,35 +2182,6 @@ impl<P: Clone> EngineCore<P> {
                 .map_err(Error::from)?;
         }
         Ok(())
-    }
-
-    fn refresh_waiting_prefixes(&mut self, selection: &Selection) -> Result<()> {
-        let Some(resources) = self.kv_resources.as_mut() else {
-            return Ok(());
-        };
-        if resources.prefix_alignment().is_none() {
-            return Ok(());
-        }
-        let publish_epoch = resources.prefix_publish_epoch();
-        self.scheduler
-            .try_for_each_selected_waiting_mut(selection, |request| {
-                if !request.needs_prefix_reprobe(publish_epoch) {
-                    return Ok(());
-                }
-                let (Some(pages), Some(identity)) =
-                    (request.cache.as_mut(), request.cache_identity.as_ref())
-                else {
-                    return Ok(());
-                };
-                request.prefix_probe_epoch = publish_epoch;
-                let restored = resources
-                    .reprobe_prefix(pages, &identity.key())
-                    .map_err(Error::from)?;
-                if restored != 0 {
-                    request.apply_restored_prefix(restored);
-                }
-                Ok(())
-            })
     }
 
     fn estimated_context(&self, request: &Request<P>) -> u32 {
@@ -2431,12 +2403,7 @@ impl<P: Clone> EngineCore<P> {
                 );
                 return Err(error);
             }
-            complete_request_lease(
-                &request.lease,
-                Ok(request.generated),
-                true,
-                request.used_cached_tokens,
-            );
+            request.finish(None, true);
             if let Some(metrics) = &mut self.metrics {
                 metrics.abort();
             }

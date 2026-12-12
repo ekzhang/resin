@@ -233,10 +233,8 @@ impl PagedKvResources {
         self.checkpoint_interval
     }
 
-    pub(crate) fn prefix_publish_epoch(&self) -> u64 {
-        self.prefix_cache
-            .as_ref()
-            .map_or(0, PrefixCache::publish_epoch)
+    pub(crate) fn prefix_publish_epoch(&self) -> Option<u64> {
+        self.prefix_cache.as_ref().map(PrefixCache::publish_epoch)
     }
 
     pub(crate) fn observe_prompt(&mut self, request: u64, key: &PrefixKey<'_>) -> u32 {
@@ -680,12 +678,7 @@ impl PagedKvResources {
             .len()
             .saturating_sub(self.layout.replay_suffix_tokens() as usize);
         let pool = &mut self.pool;
-        let found = if record_miss {
-            cache.find(key, maximum)
-        } else {
-            cache.find_reprobe(key, maximum)
-        };
-        let Some((length, snapshot)) = found else {
+        let Some((length, snapshot)) = cache.find(key, maximum, record_miss) else {
             return Ok(0);
         };
         let mut private = if !self.state_demands.is_empty() {

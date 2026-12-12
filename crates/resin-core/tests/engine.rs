@@ -2754,20 +2754,19 @@ fn non_continuation_runner_does_not_split_prefills_on_prefix_checkpoints() {
     engine.close(&mut model).unwrap();
 }
 
+fn full_context_runner_config(capacity: u32, block_tokens: u32) -> RunnerConfig {
+    let group = KvGroupLayout::new(block_tokens, 1, KvRetention::FullContext).unwrap();
+    RunnerConfig {
+        cache_layout: Some(KvLayout::new(capacity, vec![group]).unwrap()),
+        continuation_prefill: true,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn waiting_requests_reprobe_prefix_cache_after_earlier_prefill_publishes() {
     let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    16,
-                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            continuation_prefill: true,
-            ..Default::default()
-        },
+        full_context_runner_config(16, 4),
         1,
         32,
         SchedulerConfig {
@@ -2862,17 +2861,7 @@ fn waiting_requests_reprobe_prefix_cache_after_earlier_prefill_publishes() {
 #[test]
 fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
     let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    4,
-                    vec![KvGroupLayout::new(1, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            continuation_prefill: true,
-            ..Default::default()
-        },
+        full_context_runner_config(4, 1),
         3,
         4,
         SchedulerConfig {
@@ -2951,17 +2940,7 @@ fn retracted_waiting_prefix_hit_reprobes_without_double_counting_metrics() {
 #[test]
 fn retracted_prefix_that_never_ran_does_not_count_as_reuse() {
     let mut engine = EngineCore::new(
-        RunnerConfig {
-            cache_layout: Some(
-                KvLayout::new(
-                    4,
-                    vec![KvGroupLayout::new(1, 1, KvRetention::FullContext).unwrap()],
-                )
-                .unwrap(),
-            ),
-            continuation_prefill: true,
-            ..Default::default()
-        },
+        full_context_runner_config(4, 1),
         2,
         4,
         SchedulerConfig {
