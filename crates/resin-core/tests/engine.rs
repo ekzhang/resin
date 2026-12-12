@@ -2619,3 +2619,137 @@ fn a_displaced_rejected_request_does_not_block_a_higher_priority_request() {
     assert_eq!(rejected.take_result().unwrap(), [4]);
     assert_eq!(engine.cache_free_parent_count(), Some(3));
 }
+
+#[test]
+fn non_continuation_runner_packs_full_prefills_across_steps_without_splitting() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            max_batch_tokens: NonZeroU32::new(10),
+            prefill_chunk_size: NonZeroU32::new(10),
+            continuation_prefill: false,
+            ..Default::default()
+        },
+        8,
+        32,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(10),
+            prefill_chunk_size: NonZeroU32::new(10).unwrap(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let mut model = Model::default();
+
+    let first = engine.submit(input(vec![1, 2, 3, 4, 5, 6], 1)).unwrap();
+    let second = engine
+        .submit(input(vec![11, 12, 13, 14, 15, 16], 1))
+        .unwrap();
+    let third = engine.submit(input(vec![21, 22, 23, 24], 1)).unwrap();
+
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(model.plans.len(), 2);
+    assert_eq!(model.plans[0].context_lengths, [0]);
+    assert_eq!(model.plans[0].token_indptr, [0, 6]);
+    assert_eq!(model.plans[1].context_lengths, [0, 0]);
+    assert_eq!(model.plans[1].token_indptr, [0, 6, 10]);
+    assert_eq!(first.take_result().unwrap(), [7]);
+    assert_eq!(second.take_result().unwrap(), [17]);
+    assert_eq!(third.take_result().unwrap(), [25]);
+    engine.close(&mut model).unwrap();
+}
+
+#[test]
+fn non_continuation_oversized_trailing_request_does_not_poison_earlier_row() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            max_batch_tokens: NonZeroU32::new(10),
+            prefill_chunk_size: NonZeroU32::new(8),
+            continuation_prefill: false,
+            ..Default::default()
+        },
+        8,
+        32,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(10),
+            prefill_chunk_size: NonZeroU32::new(8).unwrap(),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let mut model = Model::default();
+
+    let small = engine.submit(input(vec![31, 32], 1)).unwrap();
+    engine.submit(input((0..9).collect(), 1)).unwrap();
+    engine.step(&mut model).unwrap();
+    assert_eq!(model.plans.len(), 1);
+    assert_eq!(model.plans[0].context_lengths, [0]);
+    assert_eq!(model.plans[0].token_indptr, [0, 2]);
+    assert_eq!(small.take_result().unwrap(), [33]);
+
+    let error = engine.step(&mut model).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("continuation_prefill is false"));
+    engine.close(&mut model).unwrap();
+}
+
+#[test]
+fn non_continuation_runner_does_not_split_prefills_on_prefix_checkpoints() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    8,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            max_batch_tokens: NonZeroU32::new(100),
+            prefill_chunk_size: NonZeroU32::new(100),
+            continuation_prefill: false,
+            ..Default::default()
+        },
+        8,
+        32,
+        SchedulerConfig {
+            max_batch_tokens: NonZeroU32::new(100),
+            prefill_chunk_size: NonZeroU32::new(100).unwrap(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    let mut model = Model::default();
+
+    let first = engine.submit(input(vec![1, 2, 3, 4, 5, 6], 1)).unwrap();
+    let second = engine
+        .submit(input(vec![11, 12, 13, 14, 15, 16], 1))
+        .unwrap();
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(model.plans.len(), 1);
+    assert_eq!(model.plans[0].context_lengths, [0, 0]);
+    assert_eq!(model.plans[0].token_indptr, [0, 6, 12]);
+    assert_eq!(first.take_result().unwrap(), [7]);
+    assert_eq!(second.take_result().unwrap(), [17]);
+
+    // An aligned prompt still publishes its prefix, and a prefix-cache hit on
+    // a non-continuation runner completes its remaining suffix in one step.
+    let aligned = engine.submit(input(vec![1, 2, 3, 4], 1)).unwrap();
+    engine.step(&mut model).unwrap();
+    assert_eq!(aligned.take_result().unwrap(), [5]);
+
+    let cached = engine.submit(input(vec![1, 2, 3, 4, 50, 51], 1)).unwrap();
+    assert_eq!(cached.cached_tokens(), 4);
+    engine.step(&mut model).unwrap();
+    assert_eq!(model.plans.len(), 3);
+    assert_eq!(model.plans[2].context_lengths, [4]);
+    assert_eq!(model.plans[2].token_indptr, [0, 2]);
+    assert_eq!(model.plans[2].token_ids, [50, 51]);
+    assert_eq!(cached.take_result().unwrap(), [52]);
+    engine.close(&mut model).unwrap();
+}
