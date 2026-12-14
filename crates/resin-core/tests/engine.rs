@@ -2737,20 +2737,147 @@ fn non_continuation_runner_does_not_split_prefills_on_prefix_checkpoints() {
     assert_eq!(first.take_result().unwrap(), [7]);
     assert_eq!(second.take_result().unwrap(), [17]);
 
-    // An aligned prompt still publishes its prefix, and a prefix-cache hit on
-    // a non-continuation runner completes its remaining suffix in one step.
-    let aligned = engine.submit(input(vec![1, 2, 3, 4], 1)).unwrap();
-    engine.step(&mut model).unwrap();
-    assert_eq!(aligned.take_result().unwrap(), [5]);
-
+    // The unaligned 6-token prefill above published its completed 4-token
+    // prefix; a follow-up request hits it and finishes its suffix in one step.
     let cached = engine.submit(input(vec![1, 2, 3, 4, 50, 51], 1)).unwrap();
     assert_eq!(cached.cached_tokens(), 4);
     engine.step(&mut model).unwrap();
-    assert_eq!(model.plans.len(), 3);
-    assert_eq!(model.plans[2].context_lengths, [4]);
-    assert_eq!(model.plans[2].token_indptr, [0, 2]);
-    assert_eq!(model.plans[2].token_ids, [50, 51]);
+    assert_eq!(model.plans.len(), 2);
+    assert_eq!(model.plans[1].context_lengths, [4]);
+    assert_eq!(model.plans[1].token_indptr, [0, 2]);
+    assert_eq!(model.plans[1].token_ids, [50, 51]);
     assert_eq!(cached.take_result().unwrap(), [52]);
+
+    // An exact-aligned prompt also publishes its full prefix.
+    let aligned = engine.submit(input(vec![21, 22, 23, 24], 1)).unwrap();
+    engine.step(&mut model).unwrap();
+    assert_eq!(aligned.take_result().unwrap(), [25]);
+    let aligned_hit = engine
+        .submit(input(vec![21, 22, 23, 24, 60, 61], 1))
+        .unwrap();
+    assert_eq!(aligned_hit.cached_tokens(), 4);
+    engine.step(&mut model).unwrap();
+    assert_eq!(aligned_hit.take_result().unwrap(), [62]);
+    engine.close(&mut model).unwrap();
+}
+
+#[test]
+fn unaligned_full_context_publish_never_splits_atomic_media_spans() {
+    let mut engine = EngineCore::new(
+        full_context_runner_config(16, 4),
+        2,
+        32,
+        SchedulerConfig::default(),
+        true,
+    )
+    .unwrap();
+    let mut model = Model::default();
+
+    // Span (2, 10) covers aligned boundaries 4 and 8, so unaligned prefill
+    // progress 10 and 11 must not publish a prefix ending inside the span.
+    let mut first = input((0..11).collect(), 1);
+    first.atomic_prefill_spans = vec![(2, 10)];
+    let first_handle = engine.submit(first).unwrap();
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(first_handle.take_result().unwrap(), [11]);
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 0);
+
+    let mut second = input((0..10).chain([99]).collect(), 1);
+    second.atomic_prefill_spans = vec![(2, 10)];
+    let second_handle = engine.submit(second).unwrap();
+    assert_eq!(second_handle.cached_tokens(), 0);
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(second_handle.take_result().unwrap(), [100]);
+
+    // Span (6, 11) covers boundary 8 but not boundary 4: rounding down must
+    // publish 4 (strictly before the span) rather than 8 (inside the span).
+    let mut third = input((20..32).collect(), 1);
+    third.atomic_prefill_spans = vec![(6, 11)];
+    let third_handle = engine.submit(third).unwrap();
+    // Step 1 stops at end of atomic span (11 tokens), publishing boundary 4.
+    engine.step(&mut model).unwrap();
+    assert_eq!(model.plans.last().unwrap().token_ids.len(), 11);
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 1);
+
+    let mut fourth = input((20..31).chain([200, 201]).collect(), 1);
+    fourth.atomic_prefill_spans = vec![(6, 11)];
+    let fourth_handle = engine.submit(fourth).unwrap();
+    assert_eq!(fourth_handle.cached_tokens(), 4);
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(third_handle.take_result().unwrap(), [32]);
+    assert_eq!(fourth_handle.take_result().unwrap(), [202]);
+    engine.close(&mut model).unwrap();
+}
+
+#[test]
+fn speculative_decode_publishes_crossed_full_context_prefix_boundaries() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    16,
+                    vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+                )
+                .unwrap(),
+            ),
+            continuation_prefill: true,
+            max_accepted_per_step: 4,
+            ..Default::default()
+        },
+        2,
+        32,
+        SchedulerConfig::default(),
+        true,
+    )
+    .unwrap();
+    engine.enable_kv_events().unwrap();
+    let mut model = Model::default();
+
+    let first = engine.submit(input(vec![10, 11, 12], 8)).unwrap();
+    // Prefill reaches resident_tokens=3 and samples 13 (no aligned boundary yet).
+    engine.step(&mut model).unwrap();
+    assert!(engine.drain_kv_events().is_empty());
+
+    // Speculative step accepts 2 tokens: resident_tokens jumps 3 -> 5 (crosses 4).
+    model.outputs.push_back(Ok(vec![vec![14, 15]]));
+    engine.step(&mut model).unwrap();
+    assert_eq!(engine.drain_kv_events().len(), 1);
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 1);
+
+    // Another unaligned step (5 -> 6) must not republish boundary 4.
+    model.outputs.push_back(Ok(vec![vec![16]]));
+    engine.step(&mut model).unwrap();
+    assert!(engine.drain_kv_events().is_empty());
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 1);
+
+    // Speculative step accepts 3 tokens: resident_tokens jumps 6 -> 9 (crosses 8).
+    model.outputs.push_back(Ok(vec![vec![17, 18, 19]]));
+    engine.step(&mut model).unwrap();
+    assert_eq!(engine.drain_kv_events().len(), 1);
+    assert_eq!(engine.prefix_cache_stats().unwrap().0, 2);
+
+    while engine.has_work() {
+        engine.step(&mut model).unwrap();
+    }
+    assert_eq!(
+        first.take_result().unwrap(),
+        [13, 14, 15, 16, 17, 18, 19, 20]
+    );
+
+    let second = engine
+        .submit(input(vec![10, 11, 12, 13, 14, 15, 16, 17, 99], 1))
+        .unwrap();
+    assert_eq!(second.cached_tokens(), 8);
+    engine.step(&mut model).unwrap();
+    assert_eq!(model.plans.last().unwrap().context_lengths, [8]);
+    assert_eq!(model.plans.last().unwrap().token_ids, [99]);
+    assert_eq!(second.take_result().unwrap(), [100]);
     engine.close(&mut model).unwrap();
 }
 

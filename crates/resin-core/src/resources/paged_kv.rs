@@ -725,13 +725,36 @@ impl PagedKvResources {
         Ok(length)
     }
 
+    fn is_full_history(&self) -> bool {
+        self.state_demands.is_empty()
+            && self
+                .layout
+                .groups()
+                .iter()
+                .all(|group| group.retention() == KvRetention::FullContext)
+    }
+
     /// Publish a completed aligned resident boundary. Returns false when the
     /// current progress cannot form a safe block-complete snapshot.
+    ///
+    /// For full-context history layouts, unaligned progress rounds down to the
+    /// longest completed aligned prefix and skips boundaries already recorded
+    /// for this request.
     pub fn publish_prefix(
         &mut self,
         state: &mut RequestPages,
         key: &PrefixKey<'_>,
         resident_tokens: u32,
+    ) -> Result<bool, CachePoolError> {
+        self.publish_prefix_within(state, key, resident_tokens, &[])
+    }
+
+    fn publish_prefix_within(
+        &mut self,
+        state: &mut RequestPages,
+        key: &PrefixKey<'_>,
+        resident_tokens: u32,
+        atomic_prefill_spans: &[(u32, u32)],
     ) -> Result<bool, CachePoolError> {
         if !self.state_demands.is_empty() {
             // Live state is never frozen in place. Only an authenticated,
@@ -741,11 +764,34 @@ impl PagedKvResources {
         let Some(cache) = &self.prefix_cache else {
             return Ok(false);
         };
-        let length = resident_tokens as usize;
-        if length == 0 || length > key.len() || !resident_tokens.is_multiple_of(cache.alignment()) {
+        let alignment = cache.alignment();
+        let full_history = self.is_full_history();
+        let aligned = if full_history {
+            let mut candidate = resident_tokens / alignment * alignment;
+            for &(start, end) in atomic_prefill_spans.iter().rev() {
+                if start < candidate && candidate < end {
+                    candidate = start / alignment * alignment;
+                }
+            }
+            candidate
+        } else if resident_tokens.is_multiple_of(alignment) {
+            resident_tokens
+        } else {
+            return Ok(false);
+        };
+        let length = aligned as usize;
+        if length == 0 || resident_tokens as usize > key.len() {
             return Ok(false);
         }
-        let demands = self.demands(resident_tokens);
+        if full_history
+            && self
+                .latest_prefixes
+                .get(&state.sequence().get())
+                .is_some_and(|&(_, previous)| previous >= aligned)
+        {
+            return Ok(false);
+        }
+        let demands = self.demands(aligned);
         let pages = self.pool.share_request_prefix(state, &demands)?;
         self.cache_prefix(state.sequence().get(), pages, &key.prefix(length))?;
         Ok(true)
@@ -762,13 +808,7 @@ impl PagedKvResources {
             .as_ref()
             .ok_or(CachePoolError::StaleHandle)?;
         let hash = key.hash(cache.alignment() as usize);
-        let full_history = self.state_demands.is_empty()
-            && self
-                .layout
-                .groups()
-                .iter()
-                .all(|group| group.retention() == KvRetention::FullContext);
-        let retain = full_history
+        let retain = self.is_full_history()
             || cache.is_shared(key)
             || (self.checkpoint_interval != 0
                 && key.len().is_multiple_of(self.checkpoint_interval as usize));
@@ -870,6 +910,9 @@ impl PagedKvResources {
         if !self.state_demands.is_empty() {
             self.state_resources
                 .insert(state.sequence().get(), StateResources::new(None));
+        }
+        if self.is_full_history() {
+            self.latest_prefixes.remove(&state.sequence().get());
         }
         self.pool.clear_request(state)
     }
@@ -998,9 +1041,10 @@ impl PagedKvResources {
         state: &mut RequestPages,
         key: &PrefixKey<'_>,
         resident_tokens: u32,
+        atomic_prefill_spans: &[(u32, u32)],
     ) -> Result<(), CachePoolError> {
         if self.state_demands.is_empty() {
-            self.publish_prefix(state, key, resident_tokens)?;
+            self.publish_prefix_within(state, key, resident_tokens, atomic_prefill_spans)?;
         } else {
             while let Some((id, length)) = self
                 .state_resources
@@ -2852,5 +2896,180 @@ mod tests {
             resources.clear_prefix_cache().unwrap();
             assert_eq!(resources.pool().free_parent_count(), 6);
         }
+    }
+
+    #[test]
+    fn full_history_publish_rounds_down_once_leaving_partial_tail_writable() {
+        let layout = KvLayout::new(
+            8,
+            vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+        )
+        .unwrap();
+        let mut resources = PagedKvResources::with_prefix_cache(layout).unwrap();
+        resources.set_kv_events_enabled(true);
+        let id = RequestId::new(NonZeroU64::new(1).unwrap());
+        let mut request = resources.attach(id, 0).unwrap();
+
+        resources.ensure_context(&mut request, 0, 6).unwrap();
+        assert!(
+            !resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3]), 3)
+                .unwrap()
+        );
+        // Reject resident progress longer than the supplied prefix key.
+        assert!(
+            !resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4]), 6)
+                .unwrap()
+        );
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6]), 6)
+                .unwrap()
+        );
+        assert!(!request.groups()[0].pages()[0].is_writable());
+        assert!(request.groups()[0].pages()[1].is_writable());
+        assert_eq!(resources.prefix_metrics().unwrap().entries, 1);
+        assert_eq!(resources.drain_kv_events().len(), 1);
+
+        // Subsequent unaligned progress before the next boundary is a no-op.
+        resources.ensure_context(&mut request, 6, 7).unwrap();
+        assert!(
+            !resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6, 7]), 7)
+                .unwrap()
+        );
+        assert!(resources.drain_kv_events().is_empty());
+
+        // Crossing the next aligned boundary publishes 0..8 and leaves 8..9 writable.
+        resources.ensure_context(&mut request, 7, 9).unwrap();
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), 9)
+                .unwrap()
+        );
+        assert!(!request.groups()[0].pages()[1].is_writable());
+        assert!(request.groups()[0].pages()[2].is_writable());
+        assert_eq!(resources.prefix_metrics().unwrap().entries, 2);
+        assert_eq!(resources.drain_kv_events().len(), 1);
+        resources.retire(request).unwrap();
+    }
+
+    #[test]
+    fn full_history_reset_allows_republishing_after_cache_eviction() {
+        let layout = KvLayout::new(
+            8,
+            vec![KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap()],
+        )
+        .unwrap();
+        let mut resources = PagedKvResources::with_prefix_cache(layout).unwrap();
+        resources.set_kv_events_enabled(true);
+        let id = RequestId::new(NonZeroU64::new(1).unwrap());
+        let mut request = resources.attach(id, 0).unwrap();
+
+        resources.ensure_context(&mut request, 0, 9).unwrap();
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), 9)
+                .unwrap()
+        );
+        resources.reset(&mut request).unwrap();
+        resources.clear_prefix_cache().unwrap();
+        resources.drain_kv_events();
+
+        resources.ensure_context(&mut request, 0, 9).unwrap();
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), 9)
+                .unwrap()
+        );
+        assert_eq!(resources.prefix_metrics().unwrap().entries, 1);
+        assert_eq!(resources.drain_kv_events().len(), 1);
+        resources.retire(request).unwrap();
+    }
+
+    #[test]
+    fn sliding_window_publish_requires_exact_alignment() {
+        let layout = KvLayout::new(
+            8,
+            vec![
+                KvGroupLayout::new(
+                    4,
+                    1,
+                    KvRetention::SlidingWindow {
+                        tokens: NonZeroU32::new(8).unwrap(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut resources = PagedKvResources::with_prefix_cache(layout).unwrap();
+        let id = RequestId::new(NonZeroU64::new(1).unwrap());
+        let mut request = resources.attach(id, 0).unwrap();
+        for position in 0..6 {
+            resources
+                .ensure_context(&mut request, position, position + 1)
+                .unwrap();
+        }
+        assert!(
+            !resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6]), 6)
+                .unwrap()
+        );
+        assert_eq!(resources.prefix_metrics().unwrap().entries, 0);
+        resources.retire(request).unwrap();
+    }
+
+    #[test]
+    fn multi_group_full_history_publish_uses_lcm_alignment_and_packed_slabs() {
+        let layout = KvLayout::new(
+            8,
+            vec![
+                KvGroupLayout::new(2, 2, KvRetention::FullContext).unwrap(),
+                KvGroupLayout::new(4, 1, KvRetention::FullContext).unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut resources = PagedKvResources::with_prefix_cache(layout).unwrap();
+        assert_eq!(resources.prefix_alignment(), Some(4));
+        let id = RequestId::new(NonZeroU64::new(1).unwrap());
+        let mut request = resources.attach(id, 0).unwrap();
+
+        resources.ensure_context(&mut request, 0, 6).unwrap();
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6]), 6)
+                .unwrap()
+        );
+        // Group 0 (block_tokens=2, packed 2/slab): blocks 0..2 are shared, block 2 stays writable.
+        assert!(!request.groups()[0].pages()[0].is_writable());
+        assert!(!request.groups()[0].pages()[1].is_writable());
+        assert!(request.groups()[0].pages()[2].is_writable());
+        // Group 1 (block_tokens=4): block 0 is shared, partial tail block 1 stays writable.
+        assert!(!request.groups()[1].pages()[0].is_writable());
+        assert!(request.groups()[1].pages()[1].is_writable());
+
+        // Growing and acquiring the partial tail must still succeed in both groups.
+        resources.ensure_context(&mut request, 6, 8).unwrap();
+        let access = resources
+            .acquire(
+                &[RequestResourceRef {
+                    request_id: id,
+                    state: &request,
+                }],
+                &[SequenceStep {
+                    phase: Phase::Decode,
+                    tokens: TokenRange {
+                        start: 6,
+                        count: NonZeroU32::new(1).unwrap(),
+                    },
+                    sample: true,
+                }],
+                1,
+            )
+            .unwrap();
+        resources.release(access.lease);
+        resources.retire(request).unwrap();
     }
 }
