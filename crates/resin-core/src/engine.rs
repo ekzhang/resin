@@ -2178,7 +2178,12 @@ impl<P: Clone> EngineCore<P> {
                 .as_mut()
                 .expect("prefix-enabled requests own managed pages");
             resources
-                .publish_ready_prefixes(pages, &identity, progress.resident_tokens)
+                .publish_ready_prefixes(
+                    pages,
+                    &identity,
+                    progress.resident_tokens,
+                    &request.atomic_prefill_spans,
+                )
                 .map_err(Error::from)?;
         }
         Ok(())

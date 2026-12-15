@@ -213,7 +213,7 @@ mod tests {
         resources.finish_state_initialization([id.get()]);
         resources.release(access.lease);
         resources
-            .publish_ready_prefixes(&mut req, &key(&[1, 2, 3, 4]), 4)
+            .publish_ready_prefixes(&mut req, &key(&[1, 2, 3, 4]), 4, &[])
             .unwrap();
         resources.retire(req).unwrap();
 
