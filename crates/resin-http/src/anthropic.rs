@@ -38,6 +38,7 @@ pub(crate) struct MessagesRequest {
     top_k: Option<u32>,
     #[serde(default)]
     stop_sequences: Vec<String>,
+    ignore_eos: Option<bool>,
     thinking: Option<Value>,
     #[serde(default)]
     stream: bool,
@@ -98,6 +99,11 @@ fn conversation_request(
         return Err(invalid_request("max_tokens must be positive"));
     }
     validate_sampling(body.temperature, body.top_p, body.top_k, None)?;
+    if body.ignore_eos == Some(true) {
+        return Err(invalid_request(
+            "ignore_eos is supported only by /v1/completions",
+        ));
+    }
     if body.stop_sequences.iter().any(String::is_empty) {
         return Err(invalid_request("stop sequences must not be empty"));
     }
@@ -130,6 +136,7 @@ fn conversation_request(
         priority: request_priority(state, body.priority)?,
         model: body.model,
         messages,
+        prompt: None,
         tools,
         max_output_tokens: Some(max_tokens),
         temperature: body.temperature,
@@ -141,6 +148,7 @@ fn conversation_request(
         prompt_logprobs: false,
         routed_dp_rank,
         stop: body.stop_sequences,
+        ignore_eos: false,
         reasoning_effort: None,
         chat_template_kwargs: None,
         cache_salt: body.cache_salt,
@@ -347,7 +355,10 @@ fn messages_stream(
                     let wire_index = tool_indices.get(index).copied().unwrap_or(index);
                     yield named_event("content_block_delta", json!({"type": "content_block_delta", "index": wire_index, "delta": {"type": "input_json_delta", "partial_json": delta}}));
                 }
-                GenerationEvent::FirstToken | GenerationEvent::Logprobs(_) | GenerationEvent::PromptLogprobs(_) => {}
+                GenerationEvent::FirstToken
+                | GenerationEvent::SilentFirstToken
+                | GenerationEvent::Logprobs(_)
+                | GenerationEvent::PromptLogprobs(_) => {}
                 GenerationEvent::StopSequence(sequence) => { stop_sequence = Some(sequence); }
                 GenerationEvent::Finished { reason, output_tokens, .. } => {
                     terminated = true;
