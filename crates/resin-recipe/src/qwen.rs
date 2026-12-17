@@ -2,7 +2,7 @@
 
 mod media;
 mod parser;
-pub use parser::{QwenParser, QwenTokens};
+pub use parser::{QwenParser, QwenTokens, ToolFormat};
 
 use crate::{
     Error, Prompt,

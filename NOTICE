@@ -266,3 +266,18 @@ python/sglang/kernels/ops/inkling2/nvfp4.py and
 python/sglang/kernels/jit/csrc/inkling2/routed_quant.cuh, under Apache-2.0.
 The adaptation retains device arithmetic and uses Resin's existing FlashInfer
 compilation toolchain with int64 route indices and indirect route weights.
+
+The TPU ragged paged attention v3, batched decode and mixed attention, FP8 W8A8
+quantized matmul, RMSNorm, and rotary positional embedding kernels in
+resin/backend/tpu/kernels adapt vllm-project/tpu-inference at revisions
+d9c7e19da8c497ec63b9381bb0bc9b2a5e0d4bb2 and
+da76a6a40bf4cc8fd32c0d07b471c0b4ae32754c:
+
+  Copyright 2025-2026 Google LLC
+  https://github.com/vllm-project/tpu-inference
+
+tpu-inference is licensed under the Apache License, Version 2.0. The FP8 W8A8
+per-channel weight and dynamic per-token activation quantization contract in
+resin/backend/tpu/kernels/fp8_matmul.py follows google/qwix at revision
+250aeb1aafbd3d8f6098c42b61d007a04948fd63 (Copyright 2024-2025 Google LLC,
+Apache License, Version 2.0; https://github.com/google/qwix).
