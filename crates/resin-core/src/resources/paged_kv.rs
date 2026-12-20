@@ -561,7 +561,11 @@ impl PagedKvResources {
                     .get(address)
                     .is_some_and(|page| !page.is_writable())
                 {
-                    if group.retention() == KvRetention::FullContext && !group.is_recurrent() {
+                    let partial_first_block =
+                        logical == first && !start.is_multiple_of(group.block_tokens().get());
+                    if !group.is_recurrent()
+                        && (group.retention() == KvRetention::FullContext || partial_first_block)
+                    {
                         return Err(CachePoolError::PageNotWritable);
                     }
                     indices.push(address);
@@ -1057,7 +1061,12 @@ impl PagedKvResources {
                         .map(|slot| (slot.id, slot.prefix_length))
                 })
             {
-                self.publish_state_prefix(state, id, &key.prefix(length as usize))?;
+                self.publish_state_prefix(
+                    state,
+                    id,
+                    &key.prefix(length as usize),
+                    resident_tokens,
+                )?;
             }
         }
         Ok(())
@@ -1068,6 +1077,7 @@ impl PagedKvResources {
         state: &mut RequestPages,
         reservation_id: u64,
         key: &PrefixKey<'_>,
+        resident_tokens: u32,
     ) -> Result<(), CachePoolError> {
         let snapshot = self
             .state_resources
@@ -1082,19 +1092,38 @@ impl PagedKvResources {
         if key.len() != snapshot.prefix_length as usize {
             return Err(CachePoolError::StaleHandle);
         }
-        if self.layout.groups().iter().any(|group| {
-            let Some(window) = group.read_window_tokens() else {
-                return false;
-            };
-            let first_read = snapshot
-                .prefix_length
-                .saturating_sub(window.get().saturating_sub(1))
-                / group.block_tokens();
-            let last_write = snapshot.history_write_end.saturating_sub(1) / group.block_tokens();
-            last_write.saturating_sub(first_read) >= group.window_resident_blocks().unwrap().get()
-        }) {
+        if self
+            .layout
+            .groups()
+            .iter()
+            .zip(state.groups())
+            .any(|(group, table)| {
+                let Some(window) = group.read_window_tokens() else {
+                    return false;
+                };
+                let first_read = snapshot
+                    .prefix_length
+                    .saturating_sub(window.get().saturating_sub(1))
+                    / group.block_tokens();
+                let last_write =
+                    snapshot.history_write_end.saturating_sub(1) / group.block_tokens();
+                if last_write.saturating_sub(first_read)
+                    >= group.window_resident_blocks().unwrap().get()
+                {
+                    return true;
+                }
+                let block_tokens = group.block_tokens().get();
+                !resident_tokens.is_multiple_of(block_tokens)
+                    && page_index(*group, table.pages().len(), resident_tokens / block_tokens)
+                        .is_some_and(|slot| {
+                            slot < group.active_blocks(snapshot.prefix_length).1 as usize
+                        })
+            })
+        {
             // A wide speculative/continuation lease may overwrite old ring
-            // pages. Publish only if the checkpoint's entire read window survives.
+            // pages or leave live post-prefix tokens in a partial ring block
+            // that sharing would freeze read-only. Publish only when both the
+            // checkpoint's read window and any live partial tail block survive.
             snapshot.ready = false;
             return Ok(());
         }
@@ -2585,7 +2614,12 @@ mod tests {
         resources.finish_state_initialization([first_id.get()]);
         resources.release(access.lease);
         resources
-            .publish_state_prefix(&mut first, receipt, &key(&(0..128).collect::<Vec<_>>()))
+            .publish_state_prefix(
+                &mut first,
+                receipt,
+                &key(&(0..128).collect::<Vec<_>>()),
+                128,
+            )
             .unwrap();
         assert!(resources.jobs.is_empty()); // A cold STATE checkpoint is not exported.
         assert!(first.groups()[1].pages()[0].is_writable());
@@ -2781,7 +2815,7 @@ mod tests {
         resources.finish_state_initialization([first_id.get()]);
         resources.release(access.lease);
         resources
-            .publish_state_prefix(&mut first, receipt, &key(&[1, 2]))
+            .publish_state_prefix(&mut first, receipt, &key(&[1, 2]), 2)
             .unwrap();
         resources.retire(first).unwrap();
 
@@ -2885,7 +2919,7 @@ mod tests {
                     .history_write_end = 9;
             }
             resources
-                .publish_state_prefix(&mut request, receipt, &key(&[1, 2, 3, 4]))
+                .publish_state_prefix(&mut request, receipt, &key(&[1, 2, 3, 4]), 4)
                 .unwrap();
             assert_eq!(
                 resources.prefix_metrics().unwrap().entries,
@@ -3070,6 +3104,45 @@ mod tests {
             )
             .unwrap();
         resources.release(access.lease);
+        resources.retire(request).unwrap();
+    }
+
+    #[test]
+    fn context_plan_rejects_replacing_shared_partial_window_block() {
+        let layout = KvLayout::new(
+            8,
+            vec![
+                KvGroupLayout::new(
+                    4,
+                    1,
+                    KvRetention::SlidingWindow {
+                        tokens: NonZeroU32::new(8).unwrap(),
+                    },
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut resources = PagedKvResources::with_prefix_cache(layout).unwrap();
+        let id = RequestId::new(NonZeroU64::new(1).unwrap());
+        let mut request = resources.attach(id, 0).unwrap();
+
+        for position in 0..8 {
+            resources
+                .ensure_context(&mut request, position, position + 1)
+                .unwrap();
+        }
+        assert!(
+            resources
+                .publish_prefix(&mut request, &key(&[1, 2, 3, 4, 5, 6, 7, 8]), 8)
+                .unwrap()
+        );
+        // Writing mid-block (start = 5, offset 1) into a Shared WINDOW page cannot
+        // silently replace the page without copying tokens [4..5).
+        assert!(matches!(
+            resources.ensure_context(&mut request, 5, 6),
+            Err(CachePoolError::PageNotWritable)
+        ));
         resources.retire(request).unwrap();
     }
 }
