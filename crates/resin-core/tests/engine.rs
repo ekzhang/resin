@@ -3126,3 +3126,76 @@ fn retracted_prefix_that_never_ran_does_not_count_as_reuse() {
     engine.close(&mut model).unwrap();
     assert_eq!(engine.cache_free_parent_count(), Some(4));
 }
+
+#[test]
+fn speculative_decode_crossing_state_checkpoint_preserves_window_tail_page() {
+    let mut engine = EngineCore::new(
+        RunnerConfig {
+            cache_layout: Some(
+                KvLayout::new(
+                    24,
+                    vec![
+                        KvGroupLayout::new(2, 1, KvRetention::FullContext).unwrap(),
+                        KvGroupLayout::new(
+                            2,
+                            1,
+                            KvRetention::SlidingWindow {
+                                tokens: NonZeroU32::new(5).unwrap(),
+                            },
+                        )
+                        .unwrap()
+                        .with_read_window_tokens(2)
+                        .unwrap(),
+                        KvGroupLayout::new_with_family(
+                            4,
+                            1,
+                            KvRetention::FullContext,
+                            KvGroupFamily::State,
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            ),
+            max_accepted_per_step: 4,
+            continuation_prefill: true,
+            ..Default::default()
+        },
+        2,
+        64,
+        SchedulerConfig::default(),
+        true,
+    )
+    .unwrap();
+    let mut model = Model {
+        report_checkpoints: true,
+        interior_checkpoints: true,
+        ..Default::default()
+    };
+
+    // Prefill 7 tokens: WINDOW ring (3 pages, block_tokens=2) is saturated; no aligned publish.
+    let request = engine.submit(input(vec![1, 2, 3, 4, 5, 6, 7], 10)).unwrap();
+    while engine.next_phase().unwrap() == Some(resin_core::Phase::Prefill) {
+        engine.step(&mut model).unwrap();
+    }
+
+    // Speculative decode accepts 2 tokens (resident_tokens: 7 -> 9), straddling checkpoint L = 8.
+    // Token 8 is written into WINDOW logical block 4 (partial block, offset 0 of block_tokens=2).
+    model.outputs.push_back(Ok(vec![vec![9, 10]]));
+    engine.step(&mut model).unwrap();
+    let spec_group = &model.plans.last().unwrap().cache_groups[1];
+    let spec_block4_slab =
+        spec_group.block_slab_ids[(4 - spec_group.block_table_start_indices[0]) as usize];
+
+    // Next decode writes token 9 into the same partial WINDOW logical block 4 (offset 1).
+    // That physical slab must stay intact (not swapped for an uncopied blank page).
+    model.outputs.push_back(Ok(vec![vec![11]]));
+    engine.step(&mut model).unwrap();
+    let next_group = &model.plans.last().unwrap().cache_groups[1];
+    let next_block4_slab =
+        next_group.block_slab_ids[(4 - next_group.block_table_start_indices[0]) as usize];
+    assert_eq!(next_block4_slab, spec_block4_slab);
+
+    engine.close(&mut model).unwrap();
+    assert_eq!(request.take_result().unwrap(), [8, 9, 10, 11]);
+}
