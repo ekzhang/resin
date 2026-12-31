@@ -65,6 +65,43 @@ by several checkpoints. Sliding-window and recurrent state belong to a specific
 checkpoint endpoint. Providers receive these objects as opaque keys and byte
 regions; the Engine decides which combination forms a usable prefix.
 
+### Handing off a greedy request locally
+
+[`generate_greedy`](../resin/handoff.py) runs one text request across two idle
+Engines in the same process. Give both Engines the same model, cache layout and
+storage provider. Enable `prefix_cache=True` on both and set
+`prefix_cache_storage_policy="write_through"` on the prefill Engine.
+
+```python
+from resin.handoff import generate_greedy
+
+result = generate_greedy(
+    prefill, decode, token_ids, max_output_tokens=32, stop_token_ids=[eos_id]
+)
+print(result.token_ids, result.decode_cached_tokens)
+```
+
+The prefill Engine generates the first token. The helper waits for outstanding
+writes before submitting the prompt plus that token to the decode Engine with
+the remaining budget. With two-token pages and a five-token prompt, a four-token
+hit leaves only the last prompt token and the first generated token to process.
+A miss reports zero cached tokens and recomputes the input. If the first token
+ends generation, the helper skips the decode Engine and reports `None`.
+
+Both requests use temperature zero, the same stop tokens and the same optional
+`cache_salt`. This synchronous helper needs exclusive use of both Engines until
+it returns. They stay open for reuse. It transfers no RNG state and provides no
+network transport or concurrent scheduling.
+
+The [CPU example](../scripts/prefill_handoff.py) uses a small PyTorch attention
+head with fixed random weights and compares the output with an uninterrupted
+run. From the repository root with the native extension built, try
+
+```bash
+python -m scripts.prefill_handoff --max-output-tokens 4 3 1 4 1 5
+python -m scripts.prefill_handoff --storage-bytes 0
+```
+
 ## Request cache namespaces
 
 Pass `cache_salt="project-a"` to `Engine.submit` to isolate prefix reuse for that
