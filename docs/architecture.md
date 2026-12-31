@@ -203,7 +203,9 @@ Perfetto traces.
 
 ## Current limits
 
-- no prefill/decode disaggregation;
+- no distributed prefill/decode disaggregation. Two local Engines can
+  [hand off a greedy request](cache-storage.md#handing-off-a-greedy-request-locally)
+  through shared prefix storage.
 - sparse graph-safe expert dispatch requires a shared NVLink domain and retains
   static receive storage; RDMA graph transport and communication overlap are pending;
 - model dimensions, quantization blocks, and kernel capabilities constrain layouts;
